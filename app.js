@@ -255,31 +255,6 @@ function chunkLines(lines, maxLines = 5, maxChars = 1800) {
 // In-memory wizard state storage (keyed by view_id or user_id + mc_number)
 const wizardState = new Map();
 
-// Active assessment tracking per channel (prevents concurrent wizard sessions)
-const activeAssessments = new Map();
-
-// Check if channel has active assessment
-function hasActiveAssessment(channelId) {
-  const active = activeAssessments.get(channelId);
-  if (!active) return false;
-  // Expire after 5 minutes to prevent stuck states
-  if (Date.now() - active.startedAt > 5 * 60 * 1000) {
-    activeAssessments.delete(channelId);
-    return false;
-  }
-  return true;
-}
-
-// Set active assessment for channel
-function setActiveAssessment(channelId, userId, mcNumber) {
-  activeAssessments.set(channelId, { userId, mcNumber, startedAt: Date.now() });
-}
-
-// Clear active assessment for channel
-function clearActiveAssessment(channelId) {
-  activeAssessments.delete(channelId);
-}
-
 // API call function with token refresh
 async function apiCall(endpoint, params = {}, method = "POST") {
   let attempt = 0;
@@ -454,7 +429,10 @@ function buildLoadingView(mcNumber, channelId = null) {
   };
 }
 
-function buildSessionExpiredView(titleText = "Session expired") {
+function buildErrorView(
+  titleText = "Session expired",
+  message = "Session expired. Please start a new assessment.",
+) {
   return {
     type: "modal",
     callback_id: "carrier_wizard",
@@ -465,7 +443,7 @@ function buildSessionExpiredView(titleText = "Session expired") {
         type: "section",
         text: {
           type: "mrkdwn",
-          text: "Session expired. Please start a new assessment.",
+          text: message,
         },
       },
     ],
@@ -706,7 +684,7 @@ function buildStep1View(carrierData, mcNumber, channelId, wizardId = null) {
 function buildStep2View(wizardId, incidentReports, options = {}) {
   const state = wizardState.get(wizardId);
   if (!state) {
-    return buildSessionExpiredView("Risk Details");
+    return buildErrorView("Risk Details");
   }
   if (!incidentReports) {
     incidentReports = state.incidentReports || [];
@@ -862,7 +840,7 @@ function buildStep2View(wizardId, incidentReports, options = {}) {
 function buildStep3View(wizardId, options = {}) {
   const state = wizardState.get(wizardId);
   if (!state) {
-    return buildSessionExpiredView("Vehicles");
+    return buildErrorView("Vehicles");
   }
   const { carrierData } = state;
   const companyName = normalizeNullableText(
@@ -1011,7 +989,7 @@ function buildStep3View(wizardId, options = {}) {
 function buildStep4View(wizardId, contacts = [], options = {}) {
   const state = wizardState.get(wizardId);
   if (!state) {
-    return buildSessionExpiredView("Contacts");
+    return buildErrorView("Contacts");
   }
   const { carrierData } = state;
   const companyName = normalizeNullableText(
@@ -1320,16 +1298,6 @@ slackApp.command("/risk", async ({ command, ack, respond, client }) => {
     return;
   }
 
-  // Check for concurrent assessment in this channel
-  if (hasActiveAssessment(channel_id)) {
-    const active = activeAssessments.get(channel_id);
-    await respond({
-      text: `Another carrier assessment (MC${active.mcNumber}) is in progress. Please try again shortly.`,
-      response_type: "ephemeral",
-    });
-    return;
-  }
-
   logger.info({ mcNumber, userId: user_id }, "Starting carrier wizard");
 
   // Open loading modal immediately for responsive UX
@@ -1340,7 +1308,6 @@ slackApp.command("/risk", async ({ command, ack, respond, client }) => {
       view: buildLoadingView(mcNumber, channel_id),
     });
     loadingViewId = loadingResult.view.id;
-    setActiveAssessment(channel_id, user_id, mcNumber);
   } catch (error) {
     logger.error({ err: error, mcNumber }, "Failed to open loading modal");
     await respond({
@@ -1363,14 +1330,13 @@ slackApp.command("/risk", async ({ command, ack, respond, client }) => {
         "An API error occurred. Please close this modal and try again.";
       logger.error({ message: result.message }, "API error details");
     }
-    clearActiveAssessment(channel_id);
     // The user may have already cancelled the loading modal; updating a view
     // that no longer exists rejects, and the global unhandledRejection handler
     // would take the whole process down. Swallow that here.
     try {
       await client.views.update({
         view_id: loadingViewId,
-        view: buildSessionExpiredView("Error"),
+        view: buildErrorView("Error", errorMessage),
       });
     } catch (updateError) {
       logger.warn(
@@ -1388,11 +1354,13 @@ slackApp.command("/risk", async ({ command, ack, respond, client }) => {
     !carrierData ||
     (Array.isArray(carrierData) && carrierData.length === 0)
   ) {
-    clearActiveAssessment(channel_id);
     try {
       await client.views.update({
         view_id: loadingViewId,
-        view: buildSessionExpiredView("No Data"),
+        view: buildErrorView(
+          "No Data",
+          `No data found for MC${mcNumber}.`,
+        ),
       });
     } catch (updateError) {
       logger.warn(
@@ -1453,12 +1421,34 @@ slackApp.command("/risk", async ({ command, ack, respond, client }) => {
       logger.info({ mcNumber, userId: user_id }, "Opened carrier wizard modal");
     } catch (error) {
       logger.error({ err: error, mcNumber }, "Failed to update modal");
-      clearActiveAssessment(channel_id);
     }
   })();
 
   await Promise.all([channelMessagePromise, modalUpdatePromise]);
 });
+
+// Swap the modal to a loading view before a slow fetch. Returns the new view
+// hash for the follow-up update, or null if the view is gone/stale.
+async function showStepLoading(client, body, state, wizardId) {
+  try {
+    const loadingView = buildLoadingView(state.mcNumber, state.channelId);
+    // Carry wizardId so closing the loading modal also drops the session.
+    loadingView.private_metadata = JSON.stringify({
+      mcNumber: state.mcNumber,
+      channelId: state.channelId,
+      wizardId,
+    });
+    const result = await client.views.update({
+      view_id: body.view.id,
+      hash: body.view.hash,
+      view: loadingView,
+    });
+    return result.view.hash;
+  } catch (error) {
+    logger.error({ err: error, wizardId }, "Failed to show loading view");
+    return null;
+  }
+}
 
 // Handle wizard navigation - Next button
 slackApp.action("wizard_next", async ({ ack, body, client }) => {
@@ -1481,7 +1471,7 @@ slackApp.action("wizard_next", async ({ ack, body, client }) => {
     try {
       await client.views.update({
         view_id: body.view.id,
-        view: buildSessionExpiredView(),
+        view: buildErrorView(),
       });
     } catch (error) {
       logger.error({ err: error }, "Failed to show session expired view");
@@ -1493,6 +1483,10 @@ slackApp.action("wizard_next", async ({ ack, body, client }) => {
   const userId = body.user.id;
 
   logger.info({ mcNumber, step, userId }, "Wizard next clicked");
+
+  if (![1, 2, 3].includes(step)) return;
+  const hash = await showStepLoading(client, body, state, wizardId);
+  if (!hash) return;
 
   let newView;
 
@@ -1540,21 +1534,21 @@ slackApp.action("wizard_next", async ({ ack, body, client }) => {
     const contacts = contactsResult.success
       ? contactsResult.data?.Carrier?.Contacts || []
       : [];
+    state.contacts = contacts;
     newView = buildStep4View(wizardId, contacts, { loadError });
   }
 
-  if (newView) {
-    try {
-      await client.views.update({
-        view_id: body.view.id,
-        view: newView,
-      });
-    } catch (error) {
-      logger.error(
-        { err: error, mcNumber, step },
-        "Failed to update modal view",
-      );
-    }
+  try {
+    await client.views.update({
+      view_id: body.view.id,
+      hash,
+      view: newView,
+    });
+  } catch (error) {
+    logger.error(
+      { err: error, mcNumber, step },
+      "Failed to update modal view",
+    );
   }
 });
 
@@ -1578,7 +1572,7 @@ slackApp.action("wizard_back", async ({ ack, body, client }) => {
     try {
       await client.views.update({
         view_id: body.view.id,
-        view: buildSessionExpiredView(),
+        view: buildErrorView(),
       });
     } catch (error) {
       logger.error({ err: error }, "Failed to show session expired view");
@@ -1604,6 +1598,7 @@ slackApp.action("wizard_back", async ({ ack, body, client }) => {
     try {
       await client.views.update({
         view_id: body.view.id,
+        hash: body.view.hash,
         view: newView,
       });
     } catch (error) {
@@ -1625,7 +1620,7 @@ slackApp.action("wizard_vins_next", async ({ ack, body, client }) => {
     try {
       await client.views.update({
         view_id: body.view.id,
-        view: buildSessionExpiredView("Vehicles"),
+        view: buildErrorView("Vehicles"),
       });
     } catch (error) {
       logger.error({ err: error }, "Failed to show session expired view");
@@ -1650,6 +1645,7 @@ slackApp.action("wizard_vins_next", async ({ ack, body, client }) => {
   try {
     await client.views.update({
       view_id: body.view.id,
+      hash: body.view.hash,
       view: newView,
     });
   } catch (error) {
@@ -1670,7 +1666,7 @@ slackApp.action("wizard_vins_prev", async ({ ack, body, client }) => {
     try {
       await client.views.update({
         view_id: body.view.id,
-        view: buildSessionExpiredView("Vehicles"),
+        view: buildErrorView("Vehicles"),
       });
     } catch (error) {
       logger.error({ err: error }, "Failed to show session expired view");
@@ -1696,12 +1692,60 @@ slackApp.action("wizard_vins_prev", async ({ ack, body, client }) => {
   try {
     await client.views.update({
       view_id: body.view.id,
+      hash: body.view.hash,
       view: newView,
     });
   } catch (error) {
     logger.error({ err: error }, "Failed to update VIN pagination view");
   }
 });
+
+// Handle incident pagination (5 per page, 1-based incidentPage)
+for (const [actionId, delta] of [
+  ["wizard_incidents_next", 1],
+  ["wizard_incidents_prev", -1],
+]) {
+  slackApp.action(actionId, async ({ ack, body, client }) => {
+    await ack();
+
+    let wizardId, incidentPage;
+    try {
+      ({ wizardId, incidentPage = 1 } = JSON.parse(
+        body.view.private_metadata || "{}",
+      ));
+    } catch (parseError) {
+      logger.warn({ err: parseError }, `Failed to parse private_metadata in ${actionId}`);
+      return;
+    }
+    const state = wizardState.get(wizardId);
+
+    let newView;
+    if (!state) {
+      logger.warn({ wizardId }, "Incident pagination requested without session");
+      newView = buildErrorView("Risk Details");
+    } else {
+      const totalPages = Math.max(
+        1,
+        Math.ceil((state.incidentReports || []).length / 5), // buildStep2View shows 5 per page
+      );
+      const newPage = Math.min(Math.max(incidentPage + delta, 1), totalPages);
+      state.incidentPage = newPage;
+      newView = buildStep2View(wizardId, state.incidentReports, {
+        incidentPage: newPage,
+      });
+    }
+
+    try {
+      await client.views.update({
+        view_id: body.view.id,
+        hash: body.view.hash,
+        view: newView,
+      });
+    } catch (error) {
+      logger.error({ err: error }, "Failed to update incident pagination view");
+    }
+  });
+}
 
 // Handle wizard decline
 slackApp.action("wizard_decline", async ({ ack, body, client }) => {
@@ -1724,7 +1768,7 @@ slackApp.action("wizard_decline", async ({ ack, body, client }) => {
     try {
       await client.views.update({
         view_id: body.view.id,
-        view: buildSessionExpiredView(),
+        view: buildErrorView(),
       });
     } catch (error) {
       logger.error({ err: error }, "Failed to show session expired view");
@@ -1737,8 +1781,7 @@ slackApp.action("wizard_decline", async ({ ack, body, client }) => {
 
   logger.info({ mcNumber, userId }, "Carrier declined");
 
-  // Clear active assessment and wizard state
-  clearActiveAssessment(channelId);
+  // Clear wizard state
   wizardState.delete(`${wizardId}_selected_email`);
   wizardState.delete(wizardId);
 
@@ -1814,173 +1857,6 @@ slackApp.action("select_contact", async ({ ack, body }) => {
   }
 });
 
-// Handle Send Intellivite
-slackApp.action("wizard_send_intellivite", async ({ ack, body, client }) => {
-  await ack();
-
-  let wizardId;
-  try {
-    ({ wizardId } = JSON.parse(body.view.private_metadata));
-  } catch (parseError) {
-    logger.warn(
-      { err: parseError },
-      "Failed to parse private_metadata in wizard_send_intellivite",
-    );
-    return;
-  }
-
-  const state = wizardState.get(wizardId);
-  if (!state) {
-    logger.warn(
-      { wizardId },
-      "Wizard state missing on send intellivite action",
-    );
-    try {
-      await client.views.update({
-        view_id: body.view.id,
-        view: buildSessionExpiredView(),
-      });
-    } catch (error) {
-      logger.error({ err: error }, "Failed to show session expired view");
-    }
-    return;
-  }
-
-  const { mcNumber, channelId, carrierData } = state;
-  const userId = body.user.id;
-
-  // Get email from manual input or selected contact
-  const manualEmail =
-    body.view.state?.values?.manual_email_block?.manual_email_input?.value;
-  const stateKey = `${wizardId}_selected_email`;
-  const selectedEmail = wizardState.get(stateKey);
-  const email = manualEmail || selectedEmail;
-
-  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-  if (!email || !emailRegex.test(email)) {
-    try {
-      await client.views.update({
-        view_id: body.view.id,
-        view: {
-          ...body.view,
-          blocks: [
-            ...body.view.blocks.slice(0, -1),
-            {
-              type: "section",
-              text: {
-                type: "mrkdwn",
-                text: "*Please select a contact or enter a valid email address.*",
-              },
-            },
-            body.view.blocks[body.view.blocks.length - 1],
-          ],
-        },
-      });
-    } catch (error) {
-      logger.error({ err: error }, "Failed to show email error");
-    }
-    return;
-  }
-
-  logger.info(
-    { mcNumber, email: redactEmail(email), userId },
-    "Sending Intellivite",
-  );
-
-  const result = await sendIntellivite(mcNumber, email);
-
-  if (!result.success) {
-    logger.error(
-      { err: result.message, mcNumber, email: redactEmail(email) },
-      "Failed to send Intellivite",
-    );
-    try {
-      await client.views.update({
-        view_id: body.view.id,
-        view: {
-          type: "modal",
-          title: { type: "plain_text", text: "Error" },
-          blocks: [
-            {
-              type: "section",
-              text: {
-                type: "mrkdwn",
-                text: "Failed to send Intellivite. Please try again or contact your administrator.",
-              },
-            },
-          ],
-        },
-      });
-    } catch (error) {
-      logger.error({ err: error }, "Failed to show error modal");
-    }
-    // Replacing the interactive view with a static error view bypasses the
-    // Step 4 view_closed cleanup, so release the session here to avoid leaving
-    // the channel guarded until the 5-minute expiry.
-    wizardState.delete(stateKey);
-    wizardState.delete(wizardId);
-    clearActiveAssessment(channelId);
-    return;
-  }
-
-  // Log to audit
-  try {
-    await logAuditEntry(userId, mcNumber, "invite");
-  } catch (error) {
-    logger.error({ err: error }, "Failed to log audit entry");
-  }
-
-  // Clean up wizard state
-  wizardState.delete(stateKey);
-  wizardState.delete(wizardId);
-
-  // Clear active assessment for channel
-  clearActiveAssessment(channelId);
-
-  // Post success message to channel
-  const carrierName = normalizeNullableText(
-    carrierData?.CompanyName,
-    "Unknown Carrier",
-  );
-  const safeEmail = normalizeNullableText(email, "unknown email");
-  try {
-    await client.chat.postMessage({
-      channel: channelId,
-      text: `<@${userId}> invited ${carrierName} (MC${mcNumber}) via Intellivite\nContact: ${safeEmail}`,
-    });
-  } catch (error) {
-    logger.error({ err: error }, "Failed to post success message");
-  }
-
-  // Show success modal
-  try {
-    await client.views.update({
-      view_id: body.view.id,
-      view: {
-        type: "modal",
-        title: { type: "plain_text", text: "Success" },
-        blocks: [
-          {
-            type: "section",
-            text: {
-              type: "mrkdwn",
-              text: `Intellivite sent to ${safeEmail} for ${carrierName} (MC${mcNumber}).\n\nConfirmation posted to channel.`,
-            },
-          },
-        ],
-      },
-    });
-  } catch (error) {
-    logger.error({ err: error }, "Failed to show success modal");
-  }
-});
-
-// Handle modal close (user clicked X, pressed Escape, or switched away)
-slackApp.view("carrier_wizard", async ({ ack }) => {
-  // This handles view_submission - just acknowledge
-  await ack();
-});
-
 // Handle Step 4 modal submission (Send Intellivite)
 slackApp.view("carrier_wizard_step4", async ({ ack, body, view, client }) => {
   let wizardId;
@@ -1991,25 +1867,13 @@ slackApp.view("carrier_wizard_step4", async ({ ack, body, view, client }) => {
       { err: parseError },
       "Failed to parse private_metadata in carrier_wizard_step4",
     );
-    await ack({
-      response_action: "errors",
-      errors: {
-        manual_email_block: "Session expired. Please start a new assessment.",
-      },
-    });
-    return;
   }
 
-  const state = wizardState.get(wizardId);
+  const state = wizardId && wizardState.get(wizardId);
   const userId = body.user.id;
 
   if (!state) {
-    await ack({
-      response_action: "errors",
-      errors: {
-        manual_email_block: "Session expired. Please start a new assessment.",
-      },
-    });
+    await ack({ response_action: "update", view: buildErrorView("Contacts") });
     return;
   }
 
@@ -2034,8 +1898,23 @@ slackApp.view("carrier_wizard_step4", async ({ ack, body, view, client }) => {
     return;
   }
 
-  // Acknowledge immediately while we process
-  await ack();
+  const carrierName = normalizeNullableText(
+    carrierData?.CompanyName,
+    "Unknown Carrier",
+  );
+
+  // Ack within 3s with a progress view; the result replaces it below.
+  await ack({
+    response_action: "update",
+    view: buildErrorView(
+      "Intellivite",
+      `:hourglass_flowing_sand: Sending invite for ${carrierName} (MC${mcNumber})…`,
+    ),
+  });
+
+  // The progress/result views have no view_closed cleanup, so release now.
+  wizardState.delete(stateKey);
+  wizardState.delete(wizardId);
 
   logger.info(
     { mcNumber, email: redactEmail(email), userId },
@@ -2044,52 +1923,64 @@ slackApp.view("carrier_wizard_step4", async ({ ack, body, view, client }) => {
 
   const result = await sendIntellivite(mcNumber, email);
 
+  const contact = (state.contacts || []).find((c) => c.Email === email);
+  const contactName = contact
+    ? [contact.FirstName, contact.LastName]
+        .map((part) => normalizeNullableText(part, ""))
+        .filter(Boolean)
+        .join(" ")
+    : "";
+  const recipient = contactName || email;
+
   if (!result.success) {
     logger.error(
       { err: result.message, mcNumber, email: redactEmail(email) },
       "Failed to send Intellivite",
     );
+    const failureText = `Failed to send Intellivite for ${carrierName} (MC${mcNumber}). Please try again or contact your administrator.`;
     try {
-      await client.chat.postMessage({
-        channel: channelId,
-        text: `Failed to send Intellivite for MC${mcNumber}. Please try again or contact your administrator.`,
+      await client.views.update({
+        view_id: body.view.id,
+        view: buildErrorView("Intellivite", `:x: ${failureText}`),
       });
     } catch (error) {
-      logger.error({ err: error }, "Failed to post error message");
+      logger.error({ err: error }, "Failed to show invite error view");
     }
-    // The form was already acked, so the modal is closing without firing the
-    // view_closed cleanup path — release the session here so the channel isn't
-    // left guarded until the 5-minute expiry.
-    wizardState.delete(stateKey);
-    wizardState.delete(wizardId);
-    clearActiveAssessment(channelId);
+    try {
+      await client.chat.postEphemeral({
+        channel: channelId,
+        user: userId,
+        text: failureText,
+      });
+    } catch (error) {
+      logger.error({ err: error }, "Failed to post ephemeral invite error");
+    }
     return;
   }
 
-  // Log to audit
   try {
     await logAuditEntry(userId, mcNumber, "invite");
   } catch (error) {
     logger.error({ err: error }, "Failed to log audit entry");
   }
 
-  // Clean up wizard state
-  wizardState.delete(stateKey);
-  wizardState.delete(wizardId);
+  try {
+    await client.views.update({
+      view_id: body.view.id,
+      view: buildErrorView(
+        "Intellivite",
+        `:white_check_mark: Invite sent to ${recipient} for ${carrierName} (MC${mcNumber}).`,
+      ),
+    });
+  } catch (error) {
+    logger.error({ err: error }, "Failed to show invite success view");
+  }
 
-  // Clear active assessment for channel
-  clearActiveAssessment(channelId);
-
-  // Post success message to channel
-  const carrierName = normalizeNullableText(
-    carrierData?.CompanyName,
-    "Unknown Carrier",
-  );
-  const safeEmail = normalizeNullableText(email, "unknown email");
+  // No contact email in channel posts.
   try {
     await client.chat.postMessage({
       channel: channelId,
-      text: `<@${userId}> invited ${carrierName} (MC${mcNumber}) via Intellivite\nContact: ${safeEmail}`,
+      text: `<@${userId}> invited ${carrierName} (MC${mcNumber}) via Intellivite`,
     });
   } catch (error) {
     logger.error({ err: error }, "Failed to post success message");
@@ -2107,11 +1998,7 @@ slackApp.view(
       const { wizardId } = metadata;
 
       if (wizardId) {
-        const state = wizardState.get(wizardId);
-        if (state) {
-          const { channelId } = state;
-          // Clean up
-          clearActiveAssessment(channelId);
+        if (wizardState.has(wizardId)) {
           wizardState.delete(wizardId);
           const stateKey = `${wizardId}_selected_email`;
           wizardState.delete(stateKey);
@@ -2134,11 +2021,7 @@ slackApp.view(
       const { wizardId } = metadata;
 
       if (wizardId) {
-        const state = wizardState.get(wizardId);
-        if (state) {
-          const { channelId } = state;
-          // Clean up
-          clearActiveAssessment(channelId);
+        if (wizardState.has(wizardId)) {
           wizardState.delete(`${wizardId}_selected_email`);
           wizardState.delete(wizardId);
           logger.info({ wizardId }, "Wizard closed, cleaned up state");
@@ -2157,12 +2040,11 @@ slackApp.view(
 
     try {
       const metadata = JSON.parse(view.private_metadata || "{}");
-      const { mcNumber, channelId } = metadata;
-      // The channel guard is set as soon as the loading modal opens, so a user
-      // who cancels mid-fetch must release it — otherwise /risk stays blocked
-      // for that channel until the 5-minute expiry.
-      if (channelId) {
-        clearActiveAssessment(channelId);
+      const { mcNumber, channelId, wizardId } = metadata;
+      // Closed while loading a later step: drop that wizard's session.
+      if (wizardId) {
+        wizardState.delete(`${wizardId}_selected_email`);
+        wizardState.delete(wizardId);
       }
       logger.info({ mcNumber, channelId }, "Loading modal closed by user");
     } catch (error) {
@@ -2246,11 +2128,8 @@ if (typeof module !== "undefined") {
     formatSlackLinks,
     formatInfractionLine,
     chunkLines,
-    hasActiveAssessment,
-    setActiveAssessment,
-    clearActiveAssessment,
     generateWizardId,
-    buildSessionExpiredView,
+    buildErrorView,
     buildChannelAssessmentBlocks,
     buildStep1View,
     buildStep2View,
@@ -2258,7 +2137,6 @@ if (typeof module !== "undefined") {
     buildStep4View,
     // Export maps for test manipulation
     wizardState,
-    activeAssessments,
     // Export for testing
     apiCall,
     fetchCarrierData,

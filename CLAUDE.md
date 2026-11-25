@@ -70,7 +70,6 @@
   - Step 4: Contact selection or manual email entry for Intellivite invitation
 - **Intellivite Integration**: Send carrier onboarding invitations via email
 - **Channel Broadcast**: Risk assessment summary posted to the channel on command
-- **Active Assessment Guard**: Prevents concurrent assessments in the same channel
 - **Automatic Token Refresh**: Handles expired tokens transparently with mutex
 - **Socket Mode**: No public URL required - connects via WebSocket
 - **Health Check Endpoint**: `/health` on port 3001 for container orchestration
@@ -154,8 +153,7 @@ mcp-slackbot/
 ### State Management
 
 - `wizardState` - In-memory `Map` storing wizard session data by wizardId (not persistent across restarts)
-- `activeAssessments` - Tracks concurrent assessments per channel
-- Helper functions: `hasActiveAssessment()`, `setActiveAssessment()`, `clearActiveAssessment()`
+- No concurrency lock: anyone can run `/risk` on any carrier at the same time
 
 ### API Functions
 
@@ -172,14 +170,14 @@ mcp-slackbot/
 - `buildStep2View(wizardId, carrierData)` - Incident reports modal
 - `buildStep3View(wizardId, carrierData, page)` - VIN verifications modal
 - `buildStep4View(wizardId, carrierData)` - Contact/invite modal
-- `buildSessionExpiredView()` - Session timeout error modal
+- `buildErrorView(title, message)` - Error modal (defaults to the session-expired message)
 - `buildChannelAssessmentBlocks()` - Channel broadcast message blocks
 
 ### Slack Handlers
 
 - **Command**: `/risk` - Initiates wizard, fetches carrier data, opens Step 1 modal
-- **Actions**: `wizard_next`, `wizard_back`, `wizard_vins_next`, `wizard_vins_prev`, `wizard_decline`, `select_contact`, `wizard_send_intellivite`
-- **View submissions**: `carrier_wizard`, `carrier_wizard_step4`
+- **Actions**: `wizard_next`, `wizard_back`, `wizard_vins_next`, `wizard_vins_prev`, `wizard_incidents_next`, `wizard_incidents_prev`, `wizard_decline`, `select_contact`
+- **View submissions**: `carrier_wizard_step4`
 - **View closed**: Cleanup handlers for wizard state and active assessments
 
 ## Development Guidelines

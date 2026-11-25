@@ -22,16 +22,12 @@ const {
   sanitizeHrefForSlack,
   formatSlackLinks,
   chunkLines,
-  hasActiveAssessment,
-  setActiveAssessment,
-  clearActiveAssessment,
   generateWizardId,
-  buildSessionExpiredView,
+  buildErrorView,
   buildStep2View,
   buildStep3View,
   buildStep4View,
   wizardState,
-  activeAssessments,
 } = require("../app");
 
 // Load fixtures
@@ -360,50 +356,20 @@ describe("chunkLines", () => {
   });
 });
 
-describe("Active Assessment Management", () => {
-  beforeEach(() => {
-    activeAssessments.clear();
-  });
-
-  it("returns false for unknown channel", () => {
-    expect(hasActiveAssessment("C_UNKNOWN")).toBe(false);
-  });
-
-  it("returns true after setting assessment", () => {
-    setActiveAssessment("C1", "U1", "12345");
-    expect(hasActiveAssessment("C1")).toBe(true);
-  });
-
-  it("returns false after clearing assessment", () => {
-    setActiveAssessment("C1", "U1", "12345");
-    clearActiveAssessment("C1");
-    expect(hasActiveAssessment("C1")).toBe(false);
-  });
-
-  it("expires after 5 minutes", () => {
-    activeAssessments.set("C_OLD", {
-      userId: "U1",
-      mcNumber: "123",
-      startedAt: Date.now() - 6 * 60 * 1000,
-    });
-    expect(hasActiveAssessment("C_OLD")).toBe(false);
-  });
-});
-
-describe("buildSessionExpiredView", () => {
+describe("buildErrorView", () => {
   it("returns a valid modal view", () => {
-    const view = buildSessionExpiredView();
+    const view = buildErrorView();
     expect(view.type).toBe("modal");
     expect(view.title.text).toBe("Session expired");
   });
 
   it("accepts custom title", () => {
-    const view = buildSessionExpiredView("Custom Title");
+    const view = buildErrorView("Custom Title");
     expect(view.title.text).toBe("Custom Title");
   });
 
   it("has a close button but no back button", () => {
-    const view = buildSessionExpiredView();
+    const view = buildErrorView();
     expect(view.close).toBeDefined();
     const hasBackButton = JSON.stringify(view).includes("wizard_back");
     expect(hasBackButton).toBe(false);
@@ -425,8 +391,8 @@ describe("Wizard View Builders - null state handling", () => {
     wizardState.clear();
   });
 
-  it("buildSessionExpiredView has no back button", () => {
-    const view = buildSessionExpiredView();
+  it("buildErrorView has no back button", () => {
+    const view = buildErrorView();
     const json = JSON.stringify(view);
     expect(json).not.toContain("wizard_back");
   });
