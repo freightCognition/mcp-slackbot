@@ -268,6 +268,20 @@ describe("decline outcome", () => {
     expect(client.callsTo("chat.postMessage")[0].args.text).toContain("voted no");
   });
 
+  // Regression: Slack can drop Work Object metadata yet return ok:true with a
+  // warning, so the card never shows the outcome.
+  it("falls back to a separate post when chat.update succeeds with a warning", async () => {
+    const client = fakeClient({
+      "chat.update": { ok: true, warning: "invalid_metadata_format" },
+    });
+    await getHandler("action", "wo_decline")({
+      ack: async () => {},
+      body: cardActionBody("wo_decline"),
+      client,
+    });
+    expect(client.callsTo("chat.postMessage")[0].args.text).toContain("voted no");
+  });
+
   it("wizard_decline appends a context block to a classic broadcast and keeps the modal swap", async () => {
     wizardState.set("wiz_d", {
       carrierData: { CompanyName: "Acme Freight" },

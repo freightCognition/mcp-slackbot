@@ -1377,7 +1377,9 @@ async function recordOutcome(client, { status, userId, mcNumber, channelId, carr
         const response = await client.chat.update(update);
         logSlackResponse(response, context, "Updated broadcast with outcome");
         if (update.blocks) broadcast.blocks = update.blocks;
-        return;
+        // ok:true with a warning means Slack may have dropped the metadata, so the card
+        // wouldn't show the outcome; post it separately instead.
+        if (!(update.metadata && response?.warning)) return;
       } catch (error) {
         logger.error({ err: error, ...context }, "Failed to update broadcast; posting outcome separately");
         captureWorkObjectError(error, context);
