@@ -167,7 +167,9 @@ function infractionsMarkdown(risk) {
 }
 
 function incidentsMarkdown(incidents) {
-  if (!Array.isArray(incidents) || !incidents.length) return "No incident reports found.";
+  // undefined means never loaded; only an empty list is a clean record.
+  if (!Array.isArray(incidents)) return "Incident reports not loaded. Refresh to retry.";
+  if (!incidents.length) return "No incident reports found.";
   return truncateLines(
     incidents.map(
       (r) =>

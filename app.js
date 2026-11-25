@@ -1101,7 +1101,10 @@ function buildStep4View(wizardId, contacts, options = {}) {
   // Manual email input
   blocks.push({
     type: "input",
-    block_id: "manual_email_block",
+    // A new block_id after each contact selection makes Slack drop a typed email.
+    block_id: state.emailInputVersion
+      ? `manual_email_block_${state.emailInputVersion}`
+      : "manual_email_block",
     element: {
       type: "plain_text_input",
       action_id: "manual_email_input",
@@ -1116,7 +1119,7 @@ function buildStep4View(wizardId, contacts, options = {}) {
   });
 
   // Back and Decline only - Submit handled by modal submit
-  blocks.push(...buildNavBlocks(companyName, { next: false }));
+  blocks.push(...buildNavBlocks(companyName, { back: !state.fromCard, next: false }));
 
   return {
     type: "modal",
@@ -1439,7 +1442,10 @@ function cardActionContext(body) {
 
 function broadcastFor(mcNumber, channelId, messageTs) {
   const cached = getCachedCarrier(mcNumber)?.broadcast;
-  if (cached && (!messageTs || cached.ts === messageTs)) return cached;
+  // The cache is keyed by MC only, so never touch a card in another channel.
+  if (cached && cached.channel === channelId && (!messageTs || cached.ts === messageTs)) {
+    return cached;
+  }
   return channelId && messageTs ? { channel: channelId, ts: messageTs, isWorkObject: true } : null;
 }
 
@@ -1667,6 +1673,8 @@ slackApp.action("wizard_next", async ({ ack, body, client }) => {
       ? incidentResult.data?.IncidentReports || []
       : [];
     state.incidentReports = incidentReports;
+    const cached = getCachedCarrier(mcNumber);
+    if (cached && !loadError) cached.incidents = incidentReports;
     newView = buildStep2View(wizardId, incidentReports, { loadError });
   } else if (step === 2) {
     const vinResult = await fetchCarrierVINVerifications(mcNumber);
@@ -1984,6 +1992,7 @@ slackApp.action("select_contact", async ({ ack, body, client }) => {
     // Fall back to the raw value for backward compatibility with any older view.
     const state = wizardState.get(wizardId);
     const selectedEmail = state?.contactEmails?.[selectedValue] || selectedValue;
+    if (state) state.emailInputVersion = (state.emailInputVersion || 0) + 1;
     const stateKey = `${wizardId}_selected_email`;
     wizardState.set(stateKey, selectedEmail);
     logger.info(
@@ -2025,8 +2034,11 @@ slackApp.view("carrier_wizard_step4", async ({ ack, body, view, client }) => {
   const { mcNumber, channelId, carrierData } = state;
 
   // Get email from manual input or selected contact
-  const manualEmail =
-    view.state?.values?.manual_email_block?.manual_email_input?.value;
+  const values = view.state?.values || {};
+  const manualBlockId =
+    Object.keys(values).find((id) => id.startsWith("manual_email_block")) ||
+    "manual_email_block";
+  const manualEmail = values[manualBlockId]?.manual_email_input?.value;
   const stateKey = `${wizardId}_selected_email`;
   const selectedEmail = wizardState.get(stateKey);
   const email = manualEmail || selectedEmail;
@@ -2036,7 +2048,7 @@ slackApp.view("carrier_wizard_step4", async ({ ack, body, view, client }) => {
     await ack({
       response_action: "errors",
       errors: {
-        manual_email_block:
+        [manualBlockId]:
           "Please select a contact or enter a valid email address.",
       },
     });
@@ -2134,6 +2146,18 @@ slackApp.view("carrier_wizard_step4", async ({ ack, body, view, client }) => {
 
 const MC_PATTERN = /^\d{1,8}$/;
 
+// entity.presentDetails must run before the event's trigger_id expires (~3s).
+const FLEXPANE_DEADLINE_MS = 2000;
+const DEADLINE_MISSED = Symbol("deadline missed");
+
+function withDeadline(promise, ms) {
+  let timer;
+  const deadline = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(DEADLINE_MISSED), Math.max(ms, 0));
+  });
+  return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
+}
+
 // Work Object flexpane: Slack asks for details when a user opens the card.
 slackApp.event("entity_details_requested", async ({ event, client }) => {
   const mcNumber = String(event.external_ref?.id ?? "");
@@ -2153,17 +2177,26 @@ slackApp.event("entity_details_requested", async ({ event, client }) => {
       await presentError("not_found");
       return;
     }
-    const { entry, error } = await ensureCarrier(mcNumber);
+    const deadline = Date.now() + FLEXPANE_DEADLINE_MS;
+    const carrier = await withDeadline(ensureCarrier(mcNumber), FLEXPANE_DEADLINE_MS);
+    if (carrier === DEADLINE_MISSED) {
+      logger.warn(context, "Carrier fetch missed the flexpane deadline");
+      await presentError("timeout");
+      return;
+    }
+    const { entry, error } = carrier;
     if (!entry) {
       await presentError(error === "not_found" ? "not_found" : "internal_error");
       return;
     }
     if (!entry.incidents) {
-      const incidentResult = await fetchCarrierIncidentReports(mcNumber);
-      if (incidentResult.success) {
-        entry.incidents = incidentResult.data?.IncidentReports || [];
-      } else {
-        logger.warn(context, "Failed to load incident reports for flexpane");
+      // A late result still fills the cache for the next open.
+      const incidentFetch = fetchCarrierIncidentReports(mcNumber).then((result) => {
+        if (result.success) entry.incidents = result.data?.IncidentReports || [];
+        else logger.warn(context, "Failed to load incident reports for flexpane");
+      });
+      if ((await withDeadline(incidentFetch, deadline - Date.now())) === DEADLINE_MISSED) {
+        logger.warn(context, "Incident reports missed the flexpane deadline");
       }
     }
     const metadata = buildFlexpaneMetadata(entry.data, mcNumber, {
@@ -2222,6 +2255,7 @@ slackApp.action("wo_send_intellivite", async ({ ack, body, client }) => {
         mcNumber,
         channelId,
         broadcast: broadcastFor(mcNumber, channelId, messageTs),
+        fromCard: true,
       });
       const { contacts, loadError } = await loadContacts(mcNumber);
       view = buildStep4View(wizardId, contacts, { loadError });

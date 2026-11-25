@@ -319,7 +319,14 @@ describe("work-objects", () => {
       const byKey = (k) => m.entity_payload.custom_fields.find((f) => f.key === k);
       expect(byKey("risk_level")).toMatchObject({ value: "Unavailable", tag_color: "gray" });
       expect(byKey("infractions").value).toMatch(/no infractions/i);
-      expect(byKey("incident_reports").value).toMatch(/no incident reports/i);
+      // Never-loaded incidents must not read as a clean record.
+      expect(byKey("incident_reports").value).toMatch(/not loaded/i);
+    });
+
+    it("reports an empty incident list as none found", () => {
+      const m = buildFlexpaneMetadata({}, "9", { incidents: [] });
+      const field = m.entity_payload.custom_fields.find((f) => f.key === "incident_reports");
+      expect(field.value).toMatch(/no incident reports/i);
     });
   });
 });

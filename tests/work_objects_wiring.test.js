@@ -1,7 +1,7 @@
 // Handler tests for the Work Object wiring: channel broadcast via
 // chat.postMessage, carrierCache, flexpane (entity_details_requested),
 // card actions (wo_send_intellivite / wo_decline) and outcome updates.
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, vi } from "vitest";
 import {
   installMockAxios,
   installMockSlackBolt,
@@ -352,5 +352,136 @@ describe("invite outcome", () => {
     expect(outcomeField(upd)).toMatchObject({ value: "Invite sent", tag_color: "green" });
     expect(json(upd)).not.toContain("ops@acme.test");
     expect(client.callsTo("chat.postMessage")).toHaveLength(0);
+  });
+});
+
+// Regressions from the branch code review.
+describe("review fixes", () => {
+  const flexEvent = {
+    type: "entity_details_requested",
+    user: "U3",
+    trigger_id: "TRIG-FLEX",
+    external_ref: { id: "123456", type: "carrier" },
+  };
+  const hang = () => new Promise(() => {});
+
+  it("presents the flexpane before the trigger expires when incidents are slow", async () => {
+    const client = fakeClient();
+    await runRisk(client);
+    routes["GetCarrierIncidentReports"] = hang;
+    vi.useFakeTimers();
+    try {
+      const done = getHandler("event", "entity_details_requested")({ event: flexEvent, client });
+      await vi.advanceTimersByTimeAsync(2500);
+      await done;
+    } finally {
+      vi.useRealTimers();
+    }
+    const call = client.callsTo("entity.presentDetails")[0].args;
+    expect(call.metadata).toBeDefined();
+    // Never-loaded incidents must not read as a clean record.
+    expect(json(call.metadata)).not.toContain("No incident reports found");
+    expect(json(call.metadata)).toContain("not loaded");
+  });
+
+  it("sends a timeout error when the carrier fetch misses the trigger deadline", async () => {
+    routes["GetCarrierData"] = hang;
+    routes["GetCarrierRiskAssessment"] = hang;
+    const client = fakeClient();
+    vi.useFakeTimers();
+    try {
+      const done = getHandler("event", "entity_details_requested")({ event: flexEvent, client });
+      await vi.advanceTimersByTimeAsync(2500);
+      await done;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(client.callsTo("entity.presentDetails")[0].args).toEqual({
+      trigger_id: "TRIG-FLEX",
+      error: { status: "timeout" },
+    });
+  });
+
+  it("wizard step 2 stores fetched incidents in the carrier cache for the flexpane", async () => {
+    const client = fakeClient();
+    await runRisk(client);
+    const [wizardId] = [...wizardState.keys()];
+    await getHandler("action", "wizard_next")({
+      ack: async () => {},
+      body: {
+        user: { id: "U1" },
+        view: { id: "V1", hash: "h", private_metadata: JSON.stringify({ wizardId, step: 1 }) },
+      },
+      client,
+    });
+    expect(carrierCache.get("123456").incidents).toEqual([
+      { IncidentType: "Cargo Theft", Description: "Stolen load" },
+    ]);
+  });
+
+  it("a card-launched Step 4 has no Back button (steps 2-3 were never loaded)", async () => {
+    const client = fakeClient();
+    await getHandler("action", "wo_send_intellivite")({
+      ack: async () => {},
+      body: cardActionBody("wo_send_intellivite"),
+      client,
+    });
+    expect(json(client.callsTo("views.update")[0].args.view)).not.toContain("wizard_back");
+  });
+
+  it("a flexpane action in another channel never updates the cached card", async () => {
+    const client = fakeClient({ "chat.postMessage": { ok: true, channel: "C1", ts: "999.1" } });
+    await runRisk(client);
+    client.calls.length = 0;
+    await getHandler("action", "wo_decline")({
+      ack: async () => {},
+      body: cardActionBody("wo_decline", {
+        container: { type: "entity_detail", channel_id: "C2" },
+        channel: { id: "C2" },
+      }),
+      client,
+    });
+    expect(client.callsTo("chat.update")).toHaveLength(0);
+    expect(client.callsTo("chat.postMessage")[0].args.channel).toBe("C2");
+  });
+
+  it("selecting a contact clears a typed email; submit reads the current email block", async () => {
+    const client = fakeClient();
+    await getHandler("action", "wo_send_intellivite")({
+      ack: async () => {},
+      body: cardActionBody("wo_send_intellivite"),
+      client,
+    });
+    const step4 = client.callsTo("views.update")[0].args.view;
+    const { wizardId } = JSON.parse(step4.private_metadata);
+    await getHandler("action", "select_contact")({
+      ack: async () => {},
+      body: {
+        user: { id: "U2" },
+        actions: [{ action_id: "select_contact", value: "contact_0" }],
+        view: { id: "V_TEST", hash: "h", private_metadata: step4.private_metadata },
+      },
+      client,
+    });
+    const rebuilt = client.callsTo("views.update").at(-1).args.view;
+    const input = rebuilt.blocks.find((b) => b.type === "input");
+    // A new block_id makes Slack drop the previously typed value.
+    expect(input.block_id).not.toBe("manual_email_block");
+
+    // Submit reads the email from whatever manual block id is current.
+    routes["EmailPacketInvitation"] = async (config) => ({ data: { sentTo: config } });
+    const acks = [];
+    await getHandler("view", "carrier_wizard_step4")({
+      ack: async (r) => acks.push(r),
+      body: { user: { id: "U2" }, view: { id: "V_TEST" } },
+      view: {
+        id: "V_TEST",
+        private_metadata: JSON.stringify({ wizardId }),
+        state: { values: { [input.block_id]: { manual_email_input: { value: "typed@acme.test" } } } },
+      },
+      client,
+    });
+    expect(acks[0].response_action).toBe("update");
+    expect(json(routeHits)).toContain("EmailPacketInvitation");
   });
 });
