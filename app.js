@@ -6,6 +6,7 @@ const axios = require("axios");
 const qs = require("qs");
 const { initDb, getTokens, saveTokens, logAuditEntry } = require("./db");
 const logger = require("./logger");
+const { buildCarrierEntity, buildFlexpaneMetadata } = require("./work-objects");
 
 // Configurable API URL (default to production)
 const CARRIER_API_URL =
@@ -254,6 +255,30 @@ function chunkLines(lines, maxLines = 5, maxChars = 1800) {
 
 // In-memory wizard state storage (keyed by view_id or user_id + mc_number)
 const wizardState = new Map();
+
+// Recent carrier lookups keyed by MC: { data, incidents?, broadcast?, channel, ts, expiresAt }.
+// Feeds the Work Object flexpane and card actions without refetching.
+const CARRIER_CACHE_TTL_MS = 60 * 60 * 1000;
+const carrierCache = new Map();
+
+function getCachedCarrier(mcNumber) {
+  const now = Date.now();
+  for (const [key, entry] of carrierCache) {
+    if (entry.expiresAt <= now) carrierCache.delete(key);
+  }
+  return carrierCache.get(String(mcNumber)) || null;
+}
+
+function cacheCarrier(mcNumber, fields) {
+  const key = String(mcNumber);
+  const entry = {
+    ...getCachedCarrier(key),
+    ...fields,
+    expiresAt: Date.now() + CARRIER_CACHE_TTL_MS,
+  };
+  carrierCache.set(key, entry);
+  return entry;
+}
 
 // API call function with token refresh
 async function apiCall(endpoint, params = {}, method = "POST") {
@@ -1258,6 +1283,164 @@ async function _doRefreshAccessToken() {
   }
 }
 
+// ---- Work Objects: channel broadcast, outcomes and card/flexpane support ----
+
+function riskLevelFor(data) {
+  const points = data?.RiskAssessmentDetails?.TotalPoints;
+  return isRiskPointsAvailable(points) ? getRiskLevel(Number(points)) : undefined;
+}
+
+function captureWorkObjectError(error, extra) {
+  Sentry.captureException(error, { tags: { source: "work-objects" }, extra });
+}
+
+// Invalid Work Object metadata can come back ok:true with only a warning.
+function logSlackResponse(response, context, message) {
+  const warning = response?.warning;
+  const messages = response?.response_metadata?.messages;
+  if (warning || messages?.length) {
+    logger.warn({ ...context, ok: response?.ok, warning, messages }, `${message} (with warnings)`);
+  } else {
+    logger.info({ ...context, ok: response?.ok, channel: response?.channel, ts: response?.ts }, message);
+  }
+}
+
+// Posts the assessment to the channel: a Work Object card when CARRIER_PAGE_URL
+// is set, classic blocks otherwise. Returns {channel, ts, isWorkObject, text, blocks}
+// or null when only the respond() fallback reached the channel.
+async function broadcastAssessment({ client, respond, channelId, userId, mcNumber, carrierData }) {
+  const context = { mcNumber, channelId };
+  let text;
+  let blocks;
+  try {
+    const data = Array.isArray(carrierData) ? carrierData[0] : carrierData;
+    const carrierName = normalizeNullableText(data.CompanyName, "Unknown Carrier");
+    const risk = data.RiskAssessmentDetails || {};
+    const headerRisk = isRiskPointsAvailable(risk.TotalPoints)
+      ? `${getRiskLevelEmoji(Number(risk.TotalPoints))} ${getRiskLevel(Number(risk.TotalPoints))}`
+      : "⚠️ Risk data unavailable";
+    text = `<@${userId}> is reviewing ${carrierName} (MC${mcNumber}) - ${headerRisk}`;
+    blocks = buildChannelAssessmentBlocks(carrierData, mcNumber, userId);
+    const entity = buildCarrierEntity(data, mcNumber, { riskLevel: riskLevelFor(data) });
+    context.workObject = Boolean(entity);
+    const response = await client.chat.postMessage(
+      entity
+        ? { channel: channelId, text, metadata: { entities: [entity] } }
+        : { channel: channelId, text, blocks },
+    );
+    logSlackResponse(response, context, "Posted channel assessment broadcast");
+    return {
+      channel: response.channel || channelId,
+      ts: response.ts,
+      isWorkObject: Boolean(entity),
+      text,
+      blocks: entity ? undefined : blocks,
+    };
+  } catch (error) {
+    logger.error({ err: error, ...context }, "chat.postMessage broadcast failed; falling back to respond()");
+    captureWorkObjectError(error, context);
+    if (text && blocks) {
+      try {
+        await respond({ response_type: "in_channel", replace_original: false, text, blocks });
+      } catch (respondError) {
+        logger.error({ err: respondError, ...context }, "Fallback respond() broadcast failed");
+      }
+    }
+    return null;
+  }
+}
+
+const OUTCOME_LABELS = { declined: "❌ Declined by", invited: "✅ Invite sent by" };
+
+// Marks the original broadcast with the decision; falls back to a separate
+// channel post when there is no stored message or the update fails. No emails.
+async function recordOutcome(client, { status, userId, mcNumber, channelId, carrierData, broadcast }) {
+  const carrierName = normalizeNullableText(carrierData?.CompanyName, "Unknown Carrier");
+  const label = `${OUTCOME_LABELS[status]} <@${userId}>`;
+  const context = { mcNumber, channelId, status };
+
+  if (broadcast?.ts) {
+    const text = `${broadcast.text || `${carrierName} (MC${mcNumber})`}\n${label}`;
+    let update = null;
+    if (broadcast.isWorkObject) {
+      const entity = buildCarrierEntity(carrierData || {}, mcNumber, {
+        riskLevel: riskLevelFor(carrierData),
+        outcome: { status, userId },
+      });
+      if (entity) update = { channel: broadcast.channel, ts: broadcast.ts, text, metadata: { entities: [entity] } };
+    } else if (broadcast.blocks) {
+      const blocks = [...broadcast.blocks, { type: "context", elements: [{ type: "mrkdwn", text: label }] }];
+      update = { channel: broadcast.channel, ts: broadcast.ts, text, blocks };
+    }
+    if (update) {
+      try {
+        const response = await client.chat.update(update);
+        logSlackResponse(response, context, "Updated broadcast with outcome");
+        if (update.blocks) broadcast.blocks = update.blocks;
+        return;
+      } catch (error) {
+        logger.error({ err: error, ...context }, "Failed to update broadcast; posting outcome separately");
+        captureWorkObjectError(error, context);
+      }
+    }
+  }
+
+  const text =
+    status === "declined"
+      ? `<@${userId}> voted no on ${carrierName} (MC${mcNumber})`
+      : `<@${userId}> invited ${carrierName} (MC${mcNumber}) via Intellivite`;
+  try {
+    await client.chat.postMessage({ channel: broadcast?.channel || channelId, text });
+  } catch (error) {
+    logger.error({ err: error, ...context }, "Failed to post outcome message");
+  }
+}
+
+// Shared by the wizard's Decline button and the card's Decline action.
+async function declineCarrier(client, { userId, mcNumber, channelId, carrierData, broadcast }) {
+  logger.info({ mcNumber, userId }, "Carrier declined");
+  try {
+    await logAuditEntry(userId, mcNumber, "decline");
+  } catch (error) {
+    logger.error({ err: error }, "Failed to log audit entry");
+  }
+  await recordOutcome(client, { status: "declined", userId, mcNumber, channelId, carrierData, broadcast });
+}
+
+// Cached carrier entry, fetching on a miss. Returns { entry } or { error }.
+async function ensureCarrier(mcNumber) {
+  const cached = getCachedCarrier(mcNumber);
+  if (cached?.data) return { entry: cached };
+  const result = await fetchCarrierData(mcNumber);
+  if (!result.success) return { error: result.error };
+  return { entry: cacheCarrier(mcNumber, { data: result.data }) };
+}
+
+async function loadContacts(mcNumber) {
+  const result = await fetchCarrierContacts(mcNumber);
+  const loadError = !result.success;
+  if (loadError) {
+    logger.warn({ mcNumber }, "Failed to load contacts for wizard step 4");
+  }
+  return { contacts: result.success ? result.data?.Carrier?.Contacts || [] : [], loadError };
+}
+
+// Card/flexpane buttons carry the MC as value; container holds the message.
+function cardActionContext(body) {
+  return {
+    mcNumber: String(body.actions?.[0]?.value ?? ""),
+    channelId: body.container?.channel_id || body.channel?.id,
+    messageTs: body.container?.message_ts,
+    userId: body.user.id,
+  };
+}
+
+function broadcastFor(mcNumber, channelId, messageTs) {
+  const cached = getCachedCarrier(mcNumber)?.broadcast;
+  if (cached && (!messageTs || cached.ts === messageTs)) return cached;
+  return channelId && messageTs ? { channel: channelId, ts: messageTs, isWorkObject: true } : null;
+}
+
 // /risk command - Opens carrier assessment wizard modal
 slackApp.command("/risk", async ({ command, ack, respond, client }) => {
   await ack();
@@ -1362,39 +1545,14 @@ slackApp.command("/risk", async ({ command, ack, respond, client }) => {
   // Build Step 1 view and post channel broadcast + update modal in parallel
   const view = buildStep1View(carrierData, mcNumber, channel_id);
 
-  const channelMessagePromise = (async () => {
-    try {
-      const assessmentBlocks = buildChannelAssessmentBlocks(
-        carrierData,
-        mcNumber,
-        user_id,
-      );
-      const data = Array.isArray(carrierData) ? carrierData[0] : carrierData;
-      const carrierName = normalizeNullableText(
-        data.CompanyName,
-        "Unknown Carrier",
-      );
-      const risk = data.RiskAssessmentDetails || {};
-      const headerRisk = isRiskPointsAvailable(risk.TotalPoints)
-        ? `${getRiskLevelEmoji(Number(risk.TotalPoints))} ${getRiskLevel(Number(risk.TotalPoints))}`
-        : "⚠️ Risk data unavailable";
-      await respond({
-        response_type: "in_channel",
-        replace_original: false,
-        text: `<@${user_id}> is reviewing ${carrierName} (MC${mcNumber}) - ${headerRisk}`,
-        blocks: assessmentBlocks,
-      });
-      logger.info(
-        { mcNumber, userId: user_id },
-        "Posted channel assessment broadcast",
-      );
-    } catch (error) {
-      logger.error(
-        { err: error, mcNumber, channelId: channel_id },
-        "Failed to post assessment channel message",
-      );
-    }
-  })();
+  const channelMessagePromise = broadcastAssessment({
+    client,
+    respond,
+    channelId: channel_id,
+    userId: user_id,
+    mcNumber,
+    carrierData,
+  });
 
   const modalUpdatePromise = (async () => {
     try {
@@ -1408,7 +1566,27 @@ slackApp.command("/risk", async ({ command, ack, respond, client }) => {
     }
   })();
 
-  await Promise.all([channelMessagePromise, modalUpdatePromise]);
+  const [broadcast] = await Promise.all([
+    channelMessagePromise,
+    modalUpdatePromise,
+  ]);
+
+  // Remember the broadcast so the flexpane, card actions and the wizard's
+  // outcome can find it. Fresh fetch, so drop any cached incidents.
+  cacheCarrier(mcNumber, {
+    data: Array.isArray(carrierData) ? carrierData[0] : carrierData,
+    incidents: undefined,
+    broadcast,
+    channel: broadcast?.channel,
+    ts: broadcast?.ts,
+  });
+  try {
+    const { wizardId } = JSON.parse(view.private_metadata || "{}");
+    const state = wizardState.get(wizardId);
+    if (state && broadcast) state.broadcast = broadcast;
+  } catch (error) {
+    logger.warn({ err: error, mcNumber }, "Failed to attach broadcast to wizard state");
+  }
 });
 
 // Swap the modal to a loading view before a slow fetch. Returns the new view
@@ -1510,14 +1688,7 @@ slackApp.action("wizard_next", async ({ ack, body, client }) => {
       loadError,
     });
   } else if (step === 3) {
-    const contactsResult = await fetchCarrierContacts(mcNumber);
-    const loadError = !contactsResult.success;
-    if (loadError) {
-      logger.warn({ mcNumber }, "Failed to load contacts for wizard step 4");
-    }
-    const contacts = contactsResult.success
-      ? contactsResult.data?.Carrier?.Contacts || []
-      : [];
+    const { contacts, loadError } = await loadContacts(mcNumber);
     state.contacts = contacts;
     newView = buildStep4View(wizardId, contacts, { loadError });
   }
@@ -1760,35 +1931,14 @@ slackApp.action("wizard_decline", async ({ ack, body, client }) => {
     return;
   }
 
-  const { mcNumber, channelId, carrierData } = state;
+  const { mcNumber, channelId, carrierData, broadcast } = state;
   const userId = body.user.id;
-
-  logger.info({ mcNumber, userId }, "Carrier declined");
 
   // Clear wizard state
   wizardState.delete(`${wizardId}_selected_email`);
   wizardState.delete(wizardId);
 
-  // Log to audit
-  try {
-    await logAuditEntry(userId, mcNumber, "decline");
-  } catch (error) {
-    logger.error({ err: error }, "Failed to log audit entry");
-  }
-
-  // Post decline message to channel
-  try {
-    const carrierName = normalizeNullableText(
-      carrierData?.CompanyName,
-      "Unknown Carrier",
-    );
-    await client.chat.postMessage({
-      channel: channelId,
-      text: `<@${userId}> voted no on ${carrierName} (MC${mcNumber})`,
-    });
-  } catch (error) {
-    logger.error({ err: error }, "Failed to post decline message");
-  }
+  await declineCarrier(client, { userId, mcNumber, channelId, carrierData, broadcast });
 
   // Close modal
   try {
@@ -1970,13 +2120,145 @@ slackApp.view("carrier_wizard_step4", async ({ ack, body, view, client }) => {
   }
 
   // No contact email in channel posts.
+  await recordOutcome(client, {
+    status: "invited",
+    userId,
+    mcNumber,
+    channelId,
+    carrierData,
+    broadcast: state.broadcast,
+  });
+});
+
+const MC_PATTERN = /^\d{1,8}$/;
+
+// Work Object flexpane: Slack asks for details when a user opens the card.
+slackApp.event("entity_details_requested", async ({ event, client }) => {
+  const mcNumber = String(event.external_ref?.id ?? "");
+  const triggerId = event.trigger_id;
+  const context = { mcNumber, userId: event.user };
+  const presentError = async (status) => {
+    try {
+      await client.entity.presentDetails({ trigger_id: triggerId, error: { status } });
+    } catch (error) {
+      logger.error({ err: error, ...context }, "Failed to send flexpane error");
+    }
+  };
+
   try {
-    await client.chat.postMessage({
-      channel: channelId,
-      text: `<@${userId}> invited ${carrierName} (MC${mcNumber}) via Intellivite`,
+    if (!MC_PATTERN.test(mcNumber)) {
+      logger.warn(context, "Flexpane requested for an unknown entity");
+      await presentError("not_found");
+      return;
+    }
+    const { entry, error } = await ensureCarrier(mcNumber);
+    if (!entry) {
+      await presentError(error === "not_found" ? "not_found" : "internal_error");
+      return;
+    }
+    if (!entry.incidents) {
+      const incidentResult = await fetchCarrierIncidentReports(mcNumber);
+      if (incidentResult.success) {
+        entry.incidents = incidentResult.data?.IncidentReports || [];
+      } else {
+        logger.warn(context, "Failed to load incident reports for flexpane");
+      }
+    }
+    const metadata = buildFlexpaneMetadata(entry.data, mcNumber, {
+      riskLevel: riskLevelFor(entry.data),
+      incidents: entry.incidents,
+    });
+    if (!metadata) {
+      logger.warn(context, "CARRIER_PAGE_URL unset; cannot build flexpane metadata");
+      await presentError("internal_error");
+      return;
+    }
+    const response = await client.entity.presentDetails({ trigger_id: triggerId, metadata });
+    logSlackResponse(response, context, "Presented flexpane details");
+  } catch (error) {
+    logger.error({ err: error, ...context }, "Failed to present flexpane details");
+    captureWorkObjectError(error, context);
+    await presentError("internal_error");
+  }
+});
+
+// Work Object card button: open Step 4 (contacts + invite) directly.
+slackApp.action("wo_send_intellivite", async ({ ack, body, client }) => {
+  await ack();
+  const { mcNumber, channelId, messageTs, userId } = cardActionContext(body);
+  if (!MC_PATTERN.test(mcNumber)) {
+    logger.warn({ userId }, "wo_send_intellivite with invalid MC value");
+    return;
+  }
+
+  // trigger_id expires after 3s, so open a loading modal before slow fetches.
+  const wizardId = generateWizardId();
+  const loadingView = buildLoadingView(mcNumber, channelId);
+  loadingView.private_metadata = JSON.stringify({ mcNumber, channelId, wizardId });
+  let viewId;
+  try {
+    viewId = (await client.views.open({ trigger_id: body.trigger_id, view: loadingView })).view.id;
+  } catch (error) {
+    logger.error({ err: error, mcNumber }, "Failed to open modal from Work Object action");
+    captureWorkObjectError(error, { mcNumber, action: "wo_send_intellivite" });
+    return;
+  }
+
+  let view;
+  try {
+    const { entry, error } = await ensureCarrier(mcNumber);
+    if (!entry) {
+      view = buildErrorView(
+        "Intellivite",
+        error === "not_found"
+          ? `Carrier MC${mcNumber} not found in MCP database.`
+          : "Could not load carrier data. Please try again.",
+      );
+    } else {
+      wizardState.set(wizardId, {
+        carrierData: entry.data,
+        mcNumber,
+        channelId,
+        broadcast: broadcastFor(mcNumber, channelId, messageTs),
+      });
+      const { contacts, loadError } = await loadContacts(mcNumber);
+      view = buildStep4View(wizardId, contacts, { loadError });
+    }
+  } catch (error) {
+    logger.error({ err: error, mcNumber }, "Failed to prepare Step 4 from Work Object action");
+    captureWorkObjectError(error, { mcNumber, action: "wo_send_intellivite" });
+    view = buildErrorView("Intellivite", "Something went wrong. Please try again.");
+  }
+
+  try {
+    await client.views.update({ view_id: viewId, view });
+  } catch (error) {
+    logger.error({ err: error, mcNumber }, "Failed to show Step 4 from Work Object action");
+    wizardState.delete(wizardId);
+  }
+});
+
+// Work Object card button: decline without opening the wizard.
+slackApp.action("wo_decline", async ({ ack, body, client }) => {
+  await ack();
+  const { mcNumber, channelId, messageTs, userId } = cardActionContext(body);
+  if (!MC_PATTERN.test(mcNumber)) {
+    logger.warn({ userId }, "wo_decline with invalid MC value");
+    return;
+  }
+  try {
+    const { entry } = await ensureCarrier(mcNumber);
+    await declineCarrier(client, {
+      userId,
+      mcNumber,
+      channelId,
+      carrierData: entry?.data,
+      // Without carrier data a rebuilt card would lose its fields; post instead.
+      broadcast: entry ? broadcastFor(mcNumber, channelId, messageTs) : null,
     });
   } catch (error) {
-    logger.error({ err: error }, "Failed to post success message");
+    logger.error({ err: error, mcNumber }, "Failed to decline from Work Object action");
+    captureWorkObjectError(error, { mcNumber, action: "wo_decline" });
   }
 });
 
@@ -2131,6 +2413,7 @@ if (typeof module !== "undefined") {
     buildStep4View,
     // Export maps for test manipulation
     wizardState,
+    carrierCache,
     // Export for testing
     apiCall,
     fetchCarrierData,
