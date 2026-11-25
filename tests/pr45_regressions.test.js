@@ -140,11 +140,9 @@ describe("contact selection avoids 75-char option truncation", () => {
       { FirstName: "Jane", LastName: "Doe", Email: longEmail },
     ]);
 
-    const selectBlock = view.blocks.find(
-      (b) => b.accessory?.type === "static_select",
-    );
-    expect(selectBlock).toBeDefined();
-    const option = selectBlock.accessory.options[0];
+    const card = view.blocks.find((b) => b.type === "card");
+    expect(card).toBeDefined();
+    const option = card.actions[0];
 
     // The option value must be a short id, never the (truncated) email.
     expect(option.value).toBe("contact_0");

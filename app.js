@@ -514,6 +514,66 @@ function buildChannelAssessmentBlocks(carrierData, mcNumber, userId) {
   ];
 }
 
+const RISK_CATEGORIES = ["Authority", "Insurance", "Operation", "Safety", "Other"];
+// Tag colors nearest the getRiskLevelEmoji() dots.
+const RISK_TAG_COLORS = {
+  Low: "green",
+  Medium: "yellow",
+  "Review Required": "orange",
+  Fail: "red",
+};
+const RISK_ALERT_LEVELS = {
+  Low: "success",
+  Medium: "success",
+  "Review Required": "warning",
+  Fail: "error",
+};
+const INCIDENT_PAGE_SIZE = 5;
+
+function buildHeaderBlock(text) {
+  return {
+    type: "header",
+    text: { type: "plain_text", text: text.slice(0, 150), emoji: true },
+  };
+}
+
+// Wizard navigation in one order on every step: [Back] [Decline] [Next].
+function buildNavBlocks(companyName, { back = true, next = true } = {}) {
+  const elements = [];
+  if (back) {
+    elements.push({
+      type: "button",
+      text: { type: "plain_text", text: "← Back", emoji: true },
+      action_id: "wizard_back",
+    });
+  }
+  elements.push({
+    type: "button",
+    text: { type: "plain_text", text: "Decline", emoji: true },
+    action_id: "wizard_decline",
+    style: "danger",
+    confirm: {
+      title: { type: "plain_text", text: "Decline carrier?" },
+      text: {
+        type: "plain_text",
+        text: `Decline ${companyName.slice(0, 200)}? This posts to the channel.`,
+      },
+      confirm: { type: "plain_text", text: "Decline" },
+      deny: { type: "plain_text", text: "Cancel" },
+      style: "danger",
+    },
+  });
+  if (next) {
+    elements.push({
+      type: "button",
+      text: { type: "plain_text", text: "Next →", emoji: true },
+      action_id: "wizard_next",
+      style: "primary",
+    });
+  }
+  return [{ type: "divider" }, { type: "actions", elements }];
+}
+
 // Build Step 1: Assessment Overview modal
 function buildStep1View(carrierData, mcNumber, channelId, wizardId = null) {
   const data = Array.isArray(carrierData) ? carrierData[0] : carrierData;
@@ -537,87 +597,79 @@ function buildStep1View(carrierData, mcNumber, channelId, wizardId = null) {
     wizardState.set(wId, { carrierData: data, mcNumber, channelId });
   }
 
-  // Build company name with DBA if present
-  const companyDisplay = dbaName
-    ? `*${companyName}*\n_DBA: ${dbaName}_`
-    : `*${companyName}*`;
+  const facts = [
+    ["MC", docketNumber],
+    ["DOT", dotNumber],
+    ["Authority", authorityStatus],
+    ["Trucks", trucksTotal],
+    ["Drivers", driversTotal],
+    ["Location", `${city}, ${state}`],
+  ].map(([label, value]) => ({ type: "mrkdwn", text: `*${label}:*\n${value}` }));
 
-  const blocks = [
+  const riskAvailable = isRiskPointsAvailable(risk.TotalPoints);
+  const blocks = [buildHeaderBlock(companyName)];
+  if (dbaName) {
+    blocks.push({
+      type: "context",
+      elements: [{ type: "mrkdwn", text: `DBA: ${dbaName}` }],
+    });
+  }
+  blocks.push(
     {
-      type: "section",
+      type: "alert",
+      level: riskAvailable
+        ? RISK_ALERT_LEVELS[getRiskLevel(Number(risk.TotalPoints))]
+        : "info",
       text: {
         type: "mrkdwn",
-        text: `${companyDisplay}\nDOT: ${dotNumber} | MC: ${docketNumber}`,
+        text: `*Overall Risk Assessment:* ${formatRiskLevel(risk.TotalPoints)}`,
       },
     },
     {
-      type: "section",
-      fields: [
-        {
-          type: "mrkdwn",
-          text: `*Trucks:*\n${trucksTotal}`,
-        },
-        {
-          type: "mrkdwn",
-          text: `*Drivers:*\n${driversTotal}`,
-        },
-      ],
-    },
-    {
-      type: "section",
-      fields: [
-        {
-          type: "mrkdwn",
-          text: `*Location:*\n${city}, ${state}`,
-        },
-        {
-          type: "mrkdwn",
-          text: `*Authority:*\n${authorityStatus}`,
-        },
-      ],
+      type: "layout",
+      label: "Carrier details",
+      rows: [0, 3].map((i) => ({
+        items: facts
+          .slice(i, i + 3)
+          .map((text) => ({ block: { type: "section", text } })),
+      })),
+      // Clients that can't render layout blocks show this fields section.
+      fallback: [{ type: "section", fields: facts }],
     },
     { type: "divider" },
-    {
-      type: "section",
-      fields: [
-        {
-          type: "mrkdwn",
-          text: "*Overall Risk Assessment:*",
-        },
-        {
-          type: "mrkdwn",
-          text: formatRiskLevel(risk.TotalPoints),
-        },
-      ],
-    },
-    { type: "divider" },
-  ];
+  );
 
-  // Risk categories - compact summary (details available in Step 2)
-  const categories = ["Authority", "Insurance", "Operation", "Safety", "Other"];
-  const riskFields = categories
-    .filter((category) => risk[category])
-    .map((category) => {
-      const categoryData = risk[category];
-      const infractionCount = categoryData.Infractions?.length || 0;
-      const countText = infractionCount > 0 ? ` (${infractionCount})` : "";
-      return [
-        {
-          type: "mrkdwn",
-          text: `*${category}:*`,
-        },
-        {
-          type: "mrkdwn",
-          text: `${formatRiskLevel(categoryData.TotalPoints)}${countText}`,
-        },
-      ];
-    })
-    .flat();
+  // Risk categories - level per category as a colored tag (details in Step 2)
+  const categoryElements = RISK_CATEGORIES.filter(
+    (category) => risk[category],
+  ).flatMap((category, i) => {
+    const categoryData = risk[category];
+    const available = isRiskPointsAvailable(categoryData.TotalPoints);
+    const pts = Number(categoryData.TotalPoints);
+    const infractionCount = categoryData.Infractions?.length || 0;
+    return [
+      ...(i > 0 ? [{ type: "text", text: "\n" }] : []),
+      { type: "text", text: `${category}: `, style: { bold: true } },
+      {
+        type: "tag",
+        text: available ? `${getRiskLevel(pts)} (${pts} pts)` : "Unavailable",
+        color: available ? RISK_TAG_COLORS[getRiskLevel(pts)] : "gray",
+      },
+      ...(infractionCount > 0
+        ? [
+            {
+              type: "text",
+              text: ` ${infractionCount} infraction${infractionCount === 1 ? "" : "s"}`,
+            },
+          ]
+        : []),
+    ];
+  });
 
-  if (riskFields.length > 0) {
+  if (categoryElements.length > 0) {
     blocks.push({
-      type: "section",
-      fields: riskFields,
+      type: "rich_text",
+      elements: [{ type: "rich_text_section", elements: categoryElements }],
     });
   } else {
     blocks.push({
@@ -648,27 +700,7 @@ function buildStep1View(carrierData, mcNumber, channelId, wizardId = null) {
     });
   }
 
-  // Navigation buttons
-  blocks.push(
-    { type: "divider" },
-    {
-      type: "actions",
-      elements: [
-        {
-          type: "button",
-          text: { type: "plain_text", text: "Decline", emoji: true },
-          action_id: "wizard_decline",
-          style: "danger",
-        },
-        {
-          type: "button",
-          text: { type: "plain_text", text: "Next \u2192", emoji: true },
-          action_id: "wizard_next",
-          style: "primary",
-        },
-      ],
-    },
-  );
+  blocks.push(...buildNavBlocks(companyName, { back: false }));
 
   return {
     type: "modal",
@@ -696,16 +728,13 @@ function buildStep2View(wizardId, incidentReports, options = {}) {
     "Unknown Carrier",
   );
 
-  const blocks = [
-    {
-      type: "section",
-      text: {
-        type: "mrkdwn",
-        text: `*${companyName}* - Detailed Risk Information`,
-      },
-    },
-    { type: "divider" },
-  ];
+  const incidentCount = incidentReports.length;
+  const totalPages = Math.max(1, Math.ceil(incidentCount / INCIDENT_PAGE_SIZE));
+  const requestedPage = options.incidentPage ?? state.incidentPage ?? 1;
+  const incidentPage = Math.min(Math.max(requestedPage, 1), totalPages);
+  state.incidentPage = incidentPage;
+
+  const blocks = [buildHeaderBlock(companyName), { type: "divider" }];
 
   if (options.loadError) {
     blocks.push({
@@ -722,12 +751,16 @@ function buildStep2View(wizardId, incidentReports, options = {}) {
     type: "section",
     text: {
       type: "mrkdwn",
-      text: "*Incident Reports:*",
+      text:
+        totalPages > 1
+          ? `*Incident Reports:* ${incidentCount} total (Page ${incidentPage}/${totalPages})`
+          : "*Incident Reports:*",
     },
   });
 
-  if (incidentReports && incidentReports.length > 0) {
-    incidentReports.slice(0, 5).forEach((report) => {
+  if (incidentCount > 0) {
+    const start = (incidentPage - 1) * INCIDENT_PAGE_SIZE;
+    incidentReports.slice(start, start + INCIDENT_PAGE_SIZE).forEach((report) => {
       const incidentType = normalizeNullableText(
         report.IncidentType || report.Type,
         "Incident",
@@ -746,15 +779,26 @@ function buildStep2View(wizardId, incidentReports, options = {}) {
         ],
       });
     });
-    if (incidentReports.length > 5) {
+    if (totalPages > 1) {
+      const pagerElements = [];
+      if (incidentPage > 1) {
+        pagerElements.push({
+          type: "button",
+          text: { type: "plain_text", text: "‹ Prev 5", emoji: true },
+          action_id: "wizard_incidents_prev",
+        });
+      }
+      if (incidentPage < totalPages) {
+        pagerElements.push({
+          type: "button",
+          text: { type: "plain_text", text: "Next 5 ›", emoji: true },
+          action_id: "wizard_incidents_next",
+        });
+      }
       blocks.push({
-        type: "context",
-        elements: [
-          {
-            type: "mrkdwn",
-            text: `...and ${incidentReports.length - 5} more incidents`,
-          },
-        ],
+        type: "actions",
+        block_id: "incident_pagination",
+        elements: pagerElements,
       });
     }
   } else {
@@ -799,38 +843,13 @@ function buildStep2View(wizardId, incidentReports, options = {}) {
     }
   });
 
-  // Navigation buttons
-  blocks.push(
-    { type: "divider" },
-    {
-      type: "actions",
-      elements: [
-        {
-          type: "button",
-          text: { type: "plain_text", text: "Decline", emoji: true },
-          action_id: "wizard_decline",
-          style: "danger",
-        },
-        {
-          type: "button",
-          text: { type: "plain_text", text: "Next \u2192", emoji: true },
-          action_id: "wizard_next",
-          style: "primary",
-        },
-        {
-          type: "button",
-          text: { type: "plain_text", text: "\u2190 Back", emoji: true },
-          action_id: "wizard_back",
-        },
-      ],
-    },
-  );
+  blocks.push(...buildNavBlocks(companyName));
 
   return {
     type: "modal",
     callback_id: "carrier_wizard",
     notify_on_close: true,
-    private_metadata: JSON.stringify({ wizardId, step: 2 }),
+    private_metadata: JSON.stringify({ wizardId, step: 2, incidentPage }),
     title: { type: "plain_text", text: "Risk Details", emoji: true },
     blocks,
   };
@@ -859,16 +878,7 @@ function buildStep3View(wizardId, options = {}) {
   state.vinPage = page;
   state.vinPageSize = pageSize;
 
-  const blocks = [
-    {
-      type: "section",
-      text: {
-        type: "mrkdwn",
-        text: `*${companyName}* - Vehicle Information`,
-      },
-    },
-    { type: "divider" },
-  ];
+  const blocks = [buildHeaderBlock(companyName), { type: "divider" }];
 
   if (options.loadError) {
     blocks.push({
@@ -914,14 +924,14 @@ function buildStep3View(wizardId, options = {}) {
       if (page > 0) {
         paginationElements.push({
           type: "button",
-          text: { type: "plain_text", text: "← Prev", emoji: true },
+          text: { type: "plain_text", text: `‹ Prev ${pageSize}`, emoji: true },
           action_id: "wizard_vins_prev",
         });
       }
       if (page < totalPages - 1) {
         paginationElements.push({
           type: "button",
-          text: { type: "plain_text", text: "Next →", emoji: true },
+          text: { type: "plain_text", text: `Next ${pageSize} ›`, emoji: true },
           action_id: "wizard_vins_next",
         });
       }
@@ -943,32 +953,7 @@ function buildStep3View(wizardId, options = {}) {
     });
   }
 
-  // Navigation buttons
-  blocks.push(
-    { type: "divider" },
-    {
-      type: "actions",
-      elements: [
-        {
-          type: "button",
-          text: { type: "plain_text", text: "\u2190 Back", emoji: true },
-          action_id: "wizard_back",
-        },
-        {
-          type: "button",
-          text: { type: "plain_text", text: "Next \u2192", emoji: true },
-          action_id: "wizard_next",
-          style: "primary",
-        },
-        {
-          type: "button",
-          text: { type: "plain_text", text: "Decline", emoji: true },
-          action_id: "wizard_decline",
-          style: "danger",
-        },
-      ],
-    },
-  );
+  blocks.push(...buildNavBlocks(companyName));
 
   return {
     type: "modal",
@@ -986,27 +971,21 @@ function buildStep3View(wizardId, options = {}) {
 }
 
 // Build Step 4: Contacts & Intellivite modal
-function buildStep4View(wizardId, contacts = [], options = {}) {
+function buildStep4View(wizardId, contacts, options = {}) {
   const state = wizardState.get(wizardId);
   if (!state) {
     return buildErrorView("Contacts");
   }
+  // Kept so select_contact can rebuild this view without refetching.
+  contacts = contacts || state.contacts || [];
+  state.contacts = contacts;
   const { carrierData } = state;
   const companyName = normalizeNullableText(
     carrierData.CompanyName,
     "Unknown Carrier",
   );
 
-  const blocks = [
-    {
-      type: "section",
-      text: {
-        type: "mrkdwn",
-        text: `*${companyName}* - Send Intellivite`,
-      },
-    },
-    { type: "divider" },
-  ];
+  const blocks = [buildHeaderBlock(companyName), { type: "divider" }];
 
   if (options.loadError) {
     blocks.push({
@@ -1019,12 +998,13 @@ function buildStep4View(wizardId, contacts = [], options = {}) {
   }
 
   // Contact selection - API returns FirstName, LastName, Email
-  // Slack caps option values at 75 chars, so we store a short option ID and
-  // resolve it back to the full email from wizard state on selection. Storing
-  // the (possibly >75 char) email directly as the value would truncate it and
-  // send the invite to the wrong address.
+  // Slack caps button values, so we store a short ID and resolve it back to
+  // the full email from wizard state on selection. Storing the (possibly
+  // long) email directly as the value would truncate it and send the invite
+  // to the wrong address.
   const contactEmails = {};
-  const contactOptions = (contacts || [])
+  const contactNames = {};
+  const contactCards = contacts
     .slice(0, 10)
     .filter((c) => normalizeNullableText(c.Email, ""))
     .map((contact, index) => {
@@ -1037,31 +1017,53 @@ function buildStep4View(wizardId, contacts = [], options = {}) {
       );
       const name = fullName || fallbackName;
       const email = normalizeNullableText(contact.Email, "");
-      const label = `${name} - ${email}`.slice(0, 75);
+      const role = normalizeNullableText(contact.Title || contact.Role, "");
       const optionId = `contact_${index}`;
       contactEmails[optionId] = email;
+      contactNames[optionId] = name;
+      const selected = optionId === options.selectedContactId;
       return {
-        text: {
+        type: "card",
+        block_id: `contact_card_${index}`,
+        title: { type: "plain_text", text: name.slice(0, 150) },
+        body: {
           type: "plain_text",
-          text: label,
+          text: [email, role].filter(Boolean).join(" · ").slice(0, 200),
         },
-        value: optionId,
+        actions: [
+          {
+            type: "button",
+            text: { type: "plain_text", text: selected ? "Selected" : "Select" },
+            action_id: "select_contact",
+            value: optionId,
+            ...(selected ? { style: "primary" } : {}),
+          },
+        ],
       };
     });
-  // Persist the id→email map (mutates the object held in wizardState).
+  // Persist the id→email/name maps (mutates the object held in wizardState).
   state.contactEmails = contactEmails;
+  state.contactNames = contactNames;
 
-  if (contactOptions.length > 0) {
+  if (contactNames[options.selectedContactId]) {
     blocks.push({
-      type: "section",
-      text: { type: "mrkdwn", text: "*Select a verified contact:*" },
-      accessory: {
-        type: "static_select",
-        placeholder: { type: "plain_text", text: "Choose contact" },
-        action_id: "select_contact",
-        options: contactOptions,
+      type: "alert",
+      level: "info",
+      text: {
+        type: "plain_text",
+        text: `Selected: ${contactNames[options.selectedContactId]}`.slice(0, 500),
       },
     });
+  }
+
+  if (contactCards.length > 0) {
+    blocks.push(
+      {
+        type: "section",
+        text: { type: "mrkdwn", text: "*Select a verified contact:*" },
+      },
+      ...contactCards,
+    );
   } else {
     blocks.push({
       type: "section",
@@ -1088,26 +1090,8 @@ function buildStep4View(wizardId, contacts = [], options = {}) {
     optional: true,
   });
 
-  // Navigation buttons (Back and Decline only - Submit handled by modal submit)
-  blocks.push(
-    { type: "divider" },
-    {
-      type: "actions",
-      elements: [
-        {
-          type: "button",
-          text: { type: "plain_text", text: "\u2190 Back", emoji: true },
-          action_id: "wizard_back",
-        },
-        {
-          type: "button",
-          text: { type: "plain_text", text: "Decline", emoji: true },
-          action_id: "wizard_decline",
-          style: "danger",
-        },
-      ],
-    },
-  );
+  // Back and Decline only - Submit handled by modal submit
+  blocks.push(...buildNavBlocks(companyName, { next: false }));
 
   return {
     type: "modal",
@@ -1830,9 +1814,9 @@ slackApp.action("wizard_decline", async ({ ack, body, client }) => {
 });
 
 // Handle contact selection
-slackApp.action("select_contact", async ({ ack, body }) => {
+slackApp.action("select_contact", async ({ ack, body, client }) => {
   await ack();
-  const selectedValue = body.actions[0].selected_option?.value;
+  const selectedValue = body.actions[0].value;
   if (selectedValue) {
     let wizardId;
     try {
@@ -1854,6 +1838,15 @@ slackApp.action("select_contact", async ({ ack, body }) => {
       { userId: body.user.id, selectedEmail: redactEmail(selectedEmail) },
       "Contact selected",
     );
+    try {
+      await client.views.update({
+        view_id: body.view.id,
+        hash: body.view.hash,
+        view: buildStep4View(wizardId, null, { selectedContactId: selectedValue }),
+      });
+    } catch (error) {
+      logger.error({ err: error }, "Failed to update modal after contact selection");
+    }
   }
 });
 
@@ -2131,6 +2124,7 @@ if (typeof module !== "undefined") {
     generateWizardId,
     buildErrorView,
     buildChannelAssessmentBlocks,
+    buildLoadingView,
     buildStep1View,
     buildStep2View,
     buildStep3View,
