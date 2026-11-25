@@ -58,6 +58,10 @@ NODE_ENV=production
 
 # Database Configuration (optional - defaults shown)
 LIBSQL_URL=http://libsql:8081
+
+# Slack Work Objects (optional - see "Work Object Previews" below)
+CARRIER_PAGE_URL=https://example.com/carriers?mc={mc}&dot={dot}
+CARRIER_ICON_URL=https://example.com/truck.png
 ```
 
 **Important Notes:**
@@ -375,6 +379,34 @@ Socket Mode eliminates the need for a public HTTP endpoint or ngrok.
 3. Click **Install to Workspace**
 4. Copy the **Bot User OAuth Token** (starts with `xoxb-`) to use as `SLACK_BOT_TOKEN`
 
+### Interactivity
+
+1. Navigate to **Features > Interactivity & Shortcuts**
+2. Turn **Interactivity** on (Socket Mode delivers the payloads, so any placeholder Request URL works)
+
+### Work Object Previews (optional)
+
+When `CARRIER_PAGE_URL` is set, the channel summary is posted as a Slack
+[Work Object](https://docs.slack.dev/messaging/work-objects-overview) card with
+**Send Intellivite** and **Decline** buttons, and clicking the card opens a details
+flexpane with infractions and incident reports. To enable it:
+
+1. Navigate to **Features > Work Object Previews**, enable the toggle, and add the **Item** entity type
+2. Navigate to **Features > Event Subscriptions**, enable events, and under **Subscribe to bot events** add `entity_details_requested`
+3. Reinstall the app if Slack asks you to
+4. Set `CARRIER_PAGE_URL` (and ideally `CARRIER_ICON_URL`) in `.env`
+
+Without `CARRIER_PAGE_URL` the bot posts the classic Block Kit summary instead.
+The card is visible to everyone in the channel and never includes contact emails or phone numbers.
+
+### Invite the bot to each channel
+
+The bot posts the channel summary with `chat.postMessage` and later edits it with
+`chat.update` to show the decision ("Declined by" or "Invite sent by"), so it must be a
+member of every channel where `/risk` is used: run `/invite @YourBotName` in the channel.
+If it is not a member, the summary falls back to a plain slash-command reply that cannot
+be edited, and decisions are posted as separate messages.
+
 ### App Credentials
 
 1. Navigate to **Settings > Basic Information**
@@ -395,6 +427,8 @@ Socket Mode eliminates the need for a public HTTP endpoint or ngrok.
 | `SLACK_APP_TOKEN` | Yes | Slack app-level token (Socket Mode) | `xapp-...` |
 | `NODE_ENV` | No | Environment mode | `production` or `development` |
 | `LIBSQL_URL` | No | Database connection URL | `http://libsql:8081` (default) |
+| `CARRIER_PAGE_URL` | No | Carrier page link template for Work Object cards; `{mc}` and `{dot}` are replaced. Unset means classic Block Kit summaries | `https://example.com/carriers?mc={mc}&dot={dot}` |
+| `CARRIER_ICON_URL` | No | Public HTTPS icon shown in the Work Object header (defaults to a truck emoji image) | `https://example.com/truck.png` |
 
 ## Testing
 

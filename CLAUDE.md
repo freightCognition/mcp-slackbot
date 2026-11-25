@@ -45,7 +45,8 @@
    - Socket Mode (WebSocket connection to Slack)
    - Slash command (`/risk`) via Bolt SDK
    - Multi-step modal wizard with Block Kit UI
-   - Channel broadcast of risk assessment summaries
+   - Channel broadcast of risk assessment summaries via `chat.postMessage` (bot must be a channel member)
+   - Optional Work Object card + flexpane for the broadcast ([work-objects.js](work-objects.js))
    - Signature verification handled by Bolt
 
 4. **Database Layer** ([db.js](db.js))
@@ -69,7 +70,8 @@
   - Step 3: VIN verifications with pagination (10 per page)
   - Step 4: Contact selection or manual email entry for Intellivite invitation
 - **Intellivite Integration**: Send carrier onboarding invitations via email
-- **Channel Broadcast**: Risk assessment summary posted to the channel on command
+- **Channel Broadcast**: Risk assessment summary posted to the channel on command; the decision (decline or invite) is written back onto that message with `chat.update`
+- **Work Objects** (when `CARRIER_PAGE_URL` is set): the broadcast is a Slack Work Object card (`slack#/entities/item`) with Send Intellivite / Decline buttons; opening it shows a flexpane with infractions and incident reports. Without `CARRIER_PAGE_URL`, classic Block Kit blocks are posted
 - **Automatic Token Refresh**: Handles expired tokens transparently with mutex
 - **Socket Mode**: No public URL required - connects via WebSocket
 - **Health Check Endpoint**: `/health` on port 3001 for container orchestration
@@ -79,10 +81,11 @@
 
 ```
 mcp-slackbot/
-├── app.js                              # Main Bolt application (~2,170 lines)
+├── app.js                              # Main Bolt application (~2,430 lines)
 ├── db.js                               # LibSQL database operations
 ├── logger.js                           # Pino structured logging + sensitive-data sanitizer
 ├── sentry-init.js                      # Sentry SDK init (no-op when SENTRY_DSN unset)
+├── work-objects.js                     # Pure Work Object payload builders (card + flexpane)
 ├── package.json                        # Dependencies, scripts, packageManager pin
 ├── pnpm-lock.yaml                      # pnpm lockfile
 ├── pnpm-workspace.yaml                 # pnpm settings (allowed build scripts)
@@ -101,6 +104,8 @@ mcp-slackbot/
 │   ├── runtime.test.js                 # Runtime/env sanity tests
 │   ├── sentry_init.test.js             # sentry-init.js init/no-op tests
 │   ├── token_refresh.test.js           # Token refresh + mutex tests
+│   ├── work_objects.test.js            # work-objects.js payload builder tests
+│   ├── work_objects_wiring.test.js     # Broadcast, flexpane, card action + outcome handler tests
 │   ├── helpers/                        # Shared test helpers
 │   ├── fixtures/
 │   │   ├── carrier-response.json       # Low-risk carrier test data (150 pts)
@@ -139,6 +144,14 @@ mcp-slackbot/
 - `SENTRY_ENVIRONMENT`: Sentry environment tag (default: `NODE_ENV`, then `production`)
 - `SENTRY_RELEASE`: Release identifier (default: `mcp-slackbot@<package.json version>`)
 - `SENTRY_TRACES_SAMPLE_RATE`: Trace sample rate `0..1` (default: `1.0`; values outside the range are clamped)
+- `CARRIER_PAGE_URL`: Carrier page link template for Work Object cards; `{mc}` and `{dot}` are URL-encoded and substituted. **Unset means no Work Objects** (classic blocks are posted)
+- `CARRIER_ICON_URL`: Public HTTPS icon for the Work Object header (default: a truck emoji image; set your own)
+
+### Slack App Settings
+
+- Bot scopes: `commands`, `chat:write`; Socket Mode on; Interactivity on
+- Work Objects: **Work Object Previews** enabled with entity type **Item**, and bot event `entity_details_requested` subscribed
+- The bot must be invited to every channel where `/risk` is used; otherwise the broadcast falls back to `respond(in_channel)` (not editable) and outcomes post as separate messages
 
 ## Application Structure (app.js)
 
@@ -154,6 +167,7 @@ mcp-slackbot/
 
 - `wizardState` - In-memory `Map` storing wizard session data by wizardId (not persistent across restarts)
 - No concurrency lock: anyone can run `/risk` on any carrier at the same time
+- `carrierCache` - In-memory `Map` keyed by MC: `{ data, incidents?, broadcast, channel, ts, expiresAt }`, 1-hour TTL pruned lazily on read. Feeds the flexpane and card actions; the wizard state also holds `broadcast` so outcomes can update the original message
 
 ### API Functions
 
@@ -175,8 +189,11 @@ mcp-slackbot/
 
 ### Slack Handlers
 
-- **Command**: `/risk` - Initiates wizard, fetches carrier data, opens Step 1 modal
+- **Command**: `/risk` - Initiates wizard, fetches carrier data, opens Step 1 modal, broadcasts the summary (`broadcastAssessment`)
 - **Actions**: `wizard_next`, `wizard_back`, `wizard_vins_next`, `wizard_vins_prev`, `wizard_incidents_next`, `wizard_incidents_prev`, `wizard_decline`, `select_contact`
+- **Work Object actions**: `wo_send_intellivite` (opens Step 4 directly), `wo_decline` (declines without the wizard). Both take the MC from the button `value`
+- **Events**: `entity_details_requested` - answers with `entity.presentDetails` (flexpane), or `error: { status: "not_found" | "internal_error" }`
+- **Outcomes**: `declineCarrier()` (shared by `wizard_decline` and `wo_decline`) and the Step 4 invite call `recordOutcome()`, which `chat.update`s the stored broadcast and falls back to a separate `chat.postMessage`. Never include contact emails
 - **View submissions**: `carrier_wizard_step4`
 - **View closed**: Cleanup handlers for wizard state and active assessments
 
@@ -357,4 +374,4 @@ Opens a 4-step wizard modal for the requesting user and broadcasts a risk assess
 - Health endpoint available at `http://localhost:3001/health`
 - **Always use `pnpm`, never `bun` or `npm`** — `pnpm` is pinned via `packageManager` and CI/Docker assume it
 - Tests run under **Vitest** (`pnpm test`). When adding tests, use `vitest`'s `describe`/`it`/`expect` API and place files under `tests/*.test.js`
-- When adding code paths that throw, ensure errors flow through `Sentry.captureException` with appropriate `tags` (see existing `source: "slack-bolt"` pattern) and that any user/secret data is scrubbed first
+- When adding code paths that throw, ensure errors flow through `Sentry.captureException` with appropriate `tags` (see existing `source: "slack-bolt"` and `source: "work-objects"` patterns) and that any user/secret data is scrubbed first
