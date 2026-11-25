@@ -42,18 +42,68 @@ export function installMockAxios(impl) {
   return installCachedModule("axios", mockAxios);
 }
 
+// Handlers registered by app.js on the mock Bolt App, keyed `${kind}:${id}`.
+// A view registered with {callback_id, type: "view_closed"} is keyed
+// `view_closed:<callback_id>`; everything else uses the string id.
+const registeredHandlers = new Map();
+
+function handlerKey(kind, id) {
+  if (id && typeof id === "object") {
+    return `${id.type === "view_closed" ? "view_closed" : kind}:${id.callback_id ?? id.action_id}`;
+  }
+  return `${kind}:${id}`;
+}
+
 export function installMockSlackBolt() {
+  const record = (kind) => (id, handler) => registeredHandlers.set(handlerKey(kind, id), handler);
   class MockApp {
     constructor() {}
-    command() {}
-    action() {}
-    view() {}
-    error() {}
+    command = record("command");
+    action = record("action");
+    view = record("view");
+    event = record("event");
+    error(handler) {
+      registeredHandlers.set("error:", handler);
+    }
     async start() {
       return {};
     }
+    async stop() {}
   }
   return installCachedModule("@slack/bolt", { App: MockApp });
+}
+
+// Look up a handler app.js registered, e.g. getHandler("action", "wizard_next")
+// or getHandler("view_closed", "carrier_wizard_step4").
+export function getHandler(kind, id) {
+  const handler = registeredHandlers.get(`${kind}:${id ?? ""}`);
+  if (!handler) throw new Error(`No ${kind} handler registered for "${id}"`);
+  return handler;
+}
+
+// Slack WebClient stand-in that records every call as {method, args}.
+// Override a method's response with responses["views.open"] = fn | value.
+export function fakeClient(responses = {}) {
+  const calls = [];
+  const method = (name) => async (args) => {
+    calls.push({ method: name, args });
+    const r = responses[name];
+    if (typeof r === "function") return r(args);
+    if (r !== undefined) return r;
+    return { ok: true, ts: "1700000000.000100", view: { id: "V_TEST", hash: "hash-1" } };
+  };
+  const client = { calls };
+  for (const name of [
+    "views.open", "views.update", "views.push",
+    "chat.postMessage", "chat.update", "chat.postEphemeral",
+    "entity.presentDetails",
+  ]) {
+    const [ns, fn] = name.split(".");
+    client[ns] ??= {};
+    client[ns][fn] = method(name);
+  }
+  client.callsTo = (name) => calls.filter((c) => c.method === name);
+  return client;
 }
 
 const SENTRY_LOGGER_NOOP = {
