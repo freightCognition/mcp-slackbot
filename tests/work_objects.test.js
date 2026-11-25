@@ -179,6 +179,34 @@ describe("work-objects", () => {
       expect(json).not.toMatch(/phone|email|contact/i);
     });
 
+    it("adds outcome fields when an outcome is given", () => {
+      const e = buildCarrierEntity(carrier, "555555", {
+        riskLevel: "Fail",
+        outcome: { status: "declined", userId: "U9" },
+      });
+      expect(field(e, "outcome")).toMatchObject({
+        type: "string",
+        value: "Declined",
+        tag_color: "red",
+      });
+      expect(field(e, "outcome_by")).toMatchObject({
+        type: "slack#/types/user",
+        user: { user_id: "U9" },
+      });
+      expect(e.entity_payload.display_order.slice(0, 2)).toEqual([
+        "outcome",
+        "outcome_by",
+      ]);
+      const invited = buildCarrierEntity(carrier, "555555", {
+        outcome: { status: "invited", userId: "U9" },
+      });
+      expect(field(invited, "outcome")).toMatchObject({
+        value: "Invite sent",
+        tag_color: "green",
+      });
+      expect(field(build(), "outcome")).toBeUndefined();
+    });
+
     it("degrades gracefully when fields are missing", () => {
       const e = buildCarrierEntity({}, "42", {});
       expect(e.entity_payload.attributes.title.text).toBe("MC42");

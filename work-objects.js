@@ -71,11 +71,11 @@ function coreFields(carrierData, riskLevel) {
   ];
 }
 
-function baseEntity(carrierData, mc, riskLevel, extraFields = []) {
+function baseEntity(carrierData, mc, riskLevel, extraFields = [], leadingFields = []) {
   const url = carrierPageUrl(mc, text(carrierData?.DotNumber, ""));
   if (!url) return null;
   const data = carrierData || {};
-  const custom_fields = [...coreFields(data, riskLevel), ...extraFields];
+  const custom_fields = [...leadingFields, ...coreFields(data, riskLevel), ...extraFields];
   return {
     entity_type: ENTITY_TYPE,
     url,
@@ -104,8 +104,29 @@ function baseEntity(carrierData, mc, riskLevel, extraFields = []) {
   };
 }
 
-function buildCarrierEntity(carrierData, mc, { riskLevel } = {}) {
-  const entity = baseEntity(carrierData, mc, riskLevel);
+const OUTCOMES = {
+  declined: { value: "Declined", tag_color: "red" },
+  invited: { value: "Invite sent", tag_color: "green" },
+};
+
+// Outcome fields lead the card so a decision is visible at a glance.
+function outcomeFields(outcome) {
+  const o = outcome && OUTCOMES[outcome.status];
+  if (!o) return [];
+  const fields = [stringField("outcome", "Outcome", o.value, { tag_color: o.tag_color })];
+  if (outcome.userId) {
+    fields.push({
+      key: "outcome_by",
+      label: "By",
+      type: "slack#/types/user",
+      user: { user_id: outcome.userId },
+    });
+  }
+  return fields;
+}
+
+function buildCarrierEntity(carrierData, mc, { riskLevel, outcome } = {}) {
+  const entity = baseEntity(carrierData, mc, riskLevel, [], outcomeFields(outcome));
   if (entity) entity.is_refreshable = false;
   return entity;
 }
