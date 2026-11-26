@@ -405,7 +405,8 @@ The bot posts the channel summary with `chat.postMessage` and later edits it wit
 `chat.update` to show the decision ("Declined by" or "Invite sent by"), so it must be a
 member of every channel where `/risk` is used: run `/invite @YourBotName` in the channel.
 If it is not a member, the summary falls back to a plain slash-command reply that cannot
-be edited, and decisions are posted as separate messages.
+be edited, and decisions cannot be posted to the channel (the user is told) unless the bot
+also has the `chat:write.public` scope.
 
 ### App Credentials
 

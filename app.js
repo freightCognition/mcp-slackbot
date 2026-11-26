@@ -243,7 +243,7 @@ function chunkLines(lines, maxLines = 5, maxChars = 1800) {
   return chunks;
 }
 
-// In-memory wizard state storage (keyed by view_id or user_id + mc_number)
+// In-memory wizard state storage, keyed by wizardId from generateWizardId()
 const wizardState = new Map();
 
 // Recent carrier lookups keyed by MC: { data, incidents?, broadcast?, expiresAt }.
@@ -1115,7 +1115,7 @@ function buildStep4View(wizardId, contacts, options = {}) {
     optional: true,
   });
 
-  // Back and Decline only - Submit handled by modal submit
+  // Back (hidden when opened from the card) and Decline; Submit is the modal's submit
   blocks.push(...buildNavBlocks(companyName, { back: !state.fromCard, next: false }));
 
   return {
@@ -1300,14 +1300,15 @@ function logSlackResponse(response, context, message) {
   const messages = response?.response_metadata?.messages;
   if (warning || messages?.length) {
     logger.warn({ ...context, ok: response?.ok, warning, messages }, `${message} (with warnings)`);
+    captureWorkObjectError(new Error("Slack response warning"), { ...context, warning, messages });
   } else {
     logger.info({ ...context, ok: response?.ok, channel: response?.channel, ts: response?.ts }, message);
   }
 }
 
 // Posts the assessment to the channel: a Work Object card when CARRIER_PAGE_URL
-// is set, classic blocks otherwise. Returns {channel, ts, isWorkObject, text, blocks}
-// or null when only the respond() fallback reached the channel.
+// is set, classic blocks otherwise. Returns {channel, ts, isWorkObject, text, blocks},
+// or null whenever chat.postMessage failed (a respond() fallback is attempted).
 async function broadcastAssessment({ client, respond, channelId, userId, mcNumber, carrierData }) {
   const context = { mcNumber, channelId };
   let text;
@@ -1339,11 +1340,24 @@ async function broadcastAssessment({ client, respond, channelId, userId, mcNumbe
   } catch (error) {
     logger.error({ err: error, ...context }, "chat.postMessage broadcast failed; falling back to respond()");
     captureWorkObjectError(error, context);
+    let posted = false;
     if (text && blocks) {
       try {
         await respond({ response_type: "in_channel", replace_original: false, text, blocks });
+        posted = true;
       } catch (respondError) {
         logger.error({ err: respondError, ...context }, "Fallback respond() broadcast failed");
+        captureWorkObjectError(respondError, { ...context, step: "fallback_respond" });
+      }
+    }
+    if (!posted) {
+      try {
+        await respond({
+          response_type: "ephemeral",
+          text: `Could not post the assessment for MC${mcNumber} to this channel.`,
+        });
+      } catch (ephemeralError) {
+        logger.error({ err: ephemeralError, ...context }, "Failed to tell the user the broadcast failed");
       }
     }
     return null;
@@ -1352,8 +1366,10 @@ async function broadcastAssessment({ client, respond, channelId, userId, mcNumbe
 
 const OUTCOME_LABELS = { declined: "❌ Declined by", invited: "✅ Invite sent by" };
 
-// Marks the original broadcast with the decision; falls back to a separate
-// channel post when there is no stored message or the update fails. No emails.
+// Marks the original broadcast with the decision; falls back to a separate channel
+// post when there is no stored message, the update can't be built (e.g. no
+// CARRIER_PAGE_URL), it fails, or a Work Object update returns a warning. No emails.
+// Returns true when the outcome reached the channel.
 async function recordOutcome(client, { status, userId, mcNumber, channelId, carrierData, broadcast }) {
   const carrierName = normalizeNullableText(carrierData?.CompanyName, "Unknown Carrier");
   const label = `${OUTCOME_LABELS[status]} <@${userId}>`;
@@ -1379,7 +1395,7 @@ async function recordOutcome(client, { status, userId, mcNumber, channelId, carr
         if (update.blocks) broadcast.blocks = update.blocks;
         // ok:true with a warning means Slack may have dropped the metadata, so the card
         // wouldn't show the outcome; post it separately instead.
-        if (!(update.metadata && response?.warning)) return;
+        if (!(update.metadata && response?.warning)) return true;
       } catch (error) {
         logger.error({ err: error, ...context }, "Failed to update broadcast; posting outcome separately");
         captureWorkObjectError(error, context);
@@ -1393,9 +1409,17 @@ async function recordOutcome(client, { status, userId, mcNumber, channelId, carr
       : `<@${userId}> invited ${carrierName} (MC${mcNumber}) via Intellivite`;
   try {
     await client.chat.postMessage({ channel: broadcast?.channel || channelId, text });
+    return true;
   } catch (error) {
     logger.error({ err: error, ...context }, "Failed to post outcome message");
+    captureWorkObjectError(error, { ...context, step: "fallback_post" });
+    return false;
   }
+}
+
+function captureAuditError(error) {
+  logger.error({ err: error }, "Failed to log audit entry");
+  Sentry.captureException(error, { tags: { source: "slack-bolt", op: "audit" } });
 }
 
 // Shared by the wizard's Decline button and the card's Decline action.
@@ -1404,9 +1428,9 @@ async function declineCarrier(client, { userId, mcNumber, channelId, carrierData
   try {
     await logAuditEntry(userId, mcNumber, "decline");
   } catch (error) {
-    logger.error({ err: error }, "Failed to log audit entry");
+    captureAuditError(error);
   }
-  await recordOutcome(client, { status: "declined", userId, mcNumber, channelId, carrierData, broadcast });
+  return recordOutcome(client, { status: "declined", userId, mcNumber, channelId, carrierData, broadcast });
 }
 
 // Cached carrier entry, fetching on a miss. Returns { entry } or { error }.
@@ -1559,6 +1583,8 @@ slackApp.command("/risk", async ({ command, ack, respond, client }) => {
     mcNumber,
     carrierData,
   });
+  // Outcomes submitted before the post finishes await this (never rejects).
+  wizardState.get(wizardId).broadcastPromise = channelMessagePromise;
 
   const modalUpdatePromise = (async () => {
     try {
@@ -1569,6 +1595,13 @@ slackApp.command("/risk", async ({ command, ack, respond, client }) => {
       logger.info({ mcNumber, userId: user_id }, "Opened carrier wizard modal");
     } catch (error) {
       logger.error({ err: error, mcNumber }, "Failed to update modal");
+      Sentry.captureException(error, { tags: { source: "slack-bolt" }, extra: { mcNumber, step: "open_step1" } });
+      wizardState.delete(wizardId);
+      try {
+        await respond({ text: "Failed to open the carrier wizard. Please run /risk again.", response_type: "ephemeral" });
+      } catch (respondError) {
+        logger.error({ err: respondError, mcNumber }, "Failed to tell the user the wizard did not open");
+      }
     }
   })();
 
@@ -1600,9 +1633,20 @@ async function showStepLoading(client, body, state, wizardId) {
     });
     return result.view.hash;
   } catch (error) {
-    logger.error({ err: error, wizardId }, "Failed to show loading view");
+    reportViewUpdateError(error, { wizardId }, "Failed to show loading view");
     return null;
   }
+}
+
+// hash_conflict means the user already moved the modal on; anything else is a bug.
+function reportViewUpdateError(error, context, message) {
+  if (error?.data?.error === "hash_conflict") {
+    logger.warn({ err: error, ...context }, message);
+    return false;
+  }
+  logger.error({ err: error, ...context }, message);
+  Sentry.captureException(error, { tags: { source: "slack-bolt" }, extra: context });
+  return true;
 }
 
 // Handle wizard navigation - Next button
@@ -1694,10 +1738,17 @@ slackApp.action("wizard_next", async ({ ack, body, client }) => {
       view: newView,
     });
   } catch (error) {
-    logger.error(
-      { err: error, mcNumber, step },
-      "Failed to update modal view",
-    );
+    if (reportViewUpdateError(error, { mcNumber, step }, "Failed to update modal view")) {
+      // Don't leave the user on the loading spinner.
+      try {
+        await client.views.update({
+          view_id: body.view.id,
+          view: buildErrorView("Error", "Something went wrong loading this step. Please close and run /risk again."),
+        });
+      } catch (fallbackError) {
+        logger.error({ err: fallbackError, mcNumber }, "Failed to show error view after step update failure");
+      }
+    }
   }
 });
 
@@ -1878,12 +1929,13 @@ slackApp.action("wizard_decline", async ({ ack, body, client }) => {
     return;
   }
 
-  const { mcNumber, channelId, carrierData, broadcast } = state;
+  const { mcNumber, channelId, carrierData } = state;
   const userId = body.user.id;
 
   wizardState.delete(wizardId);
 
-  await declineCarrier(client, { userId, mcNumber, channelId, carrierData, broadcast });
+  const broadcast = (await state.broadcastPromise) ?? state.broadcast;
+  const notified = await declineCarrier(client, { userId, mcNumber, channelId, carrierData, broadcast });
 
   // Close modal
   try {
@@ -1897,7 +1949,9 @@ slackApp.action("wizard_decline", async ({ ack, body, client }) => {
             type: "section",
             text: {
               type: "mrkdwn",
-              text: "Carrier assessment declined. Message posted to channel.",
+              text: notified
+                ? "Carrier assessment declined. Message posted to channel."
+                : "Carrier assessment declined and recorded, but the channel could not be notified.",
             },
           },
         ],
@@ -2027,7 +2081,7 @@ slackApp.view("carrier_wizard_step4", async ({ ack, body, view, client }) => {
       { err: result.message, mcNumber, email: redactEmail(email) },
       "Failed to send Intellivite",
     );
-    const failureText = `Failed to send Intellivite for ${carrierName} (MC${mcNumber}). Please try again or contact your administrator.`;
+    const failureText = `Failed to send Intellivite for ${carrierName} (MC${mcNumber}). Run /risk again or use the card's Send Intellivite button to retry.`;
     try {
       await client.views.update({
         view_id: body.view.id,
@@ -2035,6 +2089,7 @@ slackApp.view("carrier_wizard_step4", async ({ ack, body, view, client }) => {
       });
     } catch (error) {
       logger.error({ err: error }, "Failed to show invite error view");
+      Sentry.captureException(error, { tags: { source: "slack-bolt" }, extra: { mcNumber, step: "invite_error_view" } });
     }
     try {
       await client.chat.postEphemeral({
@@ -2051,30 +2106,41 @@ slackApp.view("carrier_wizard_step4", async ({ ack, body, view, client }) => {
   try {
     await logAuditEntry(userId, mcNumber, "invite");
   } catch (error) {
-    logger.error({ err: error }, "Failed to log audit entry");
+    captureAuditError(error);
   }
 
+  const postEphemeral = async (text) => {
+    try {
+      await client.chat.postEphemeral({ channel: channelId, user: userId, text });
+    } catch (error) {
+      logger.error({ err: error }, "Failed to post ephemeral invite result");
+    }
+  };
+
+  const successText = `Invite sent to ${recipient} for ${carrierName} (MC${mcNumber}).`;
   try {
     await client.views.update({
       view_id: body.view.id,
-      view: buildErrorView(
-        "Intellivite",
-        `:white_check_mark: Invite sent to ${recipient} for ${carrierName} (MC${mcNumber}).`,
-      ),
+      view: buildErrorView("Intellivite", `:white_check_mark: ${successText}`),
     });
   } catch (error) {
     logger.error({ err: error }, "Failed to show invite success view");
+    Sentry.captureException(error, { tags: { source: "slack-bolt" }, extra: { mcNumber, step: "invite_success_view" } });
+    await postEphemeral(successText);
   }
 
   // No contact email in channel posts.
-  await recordOutcome(client, {
+  const notified = await recordOutcome(client, {
     status: "invited",
     userId,
     mcNumber,
     channelId,
     carrierData,
-    broadcast: state.broadcast,
+    broadcast: (await state.broadcastPromise) ?? state.broadcast,
   });
+  if (!notified) {
+    await postEphemeral(`Invite sent for ${carrierName} (MC${mcNumber}), but the channel was not notified.`);
+  }
 });
 
 const MC_PATTERN = /^\d{1,8}$/;
@@ -2101,6 +2167,7 @@ slackApp.event("entity_details_requested", async ({ event, client }) => {
       await client.entity.presentDetails({ trigger_id: triggerId, error: { status } });
     } catch (error) {
       logger.error({ err: error, ...context }, "Failed to send flexpane error");
+      captureWorkObjectError(error, { ...context, step: "present_error" });
     }
   };
 
@@ -2170,6 +2237,15 @@ slackApp.action("wo_send_intellivite", async ({ ack, body, client }) => {
   } catch (error) {
     logger.error({ err: error, mcNumber }, "Failed to open modal from Work Object action");
     captureWorkObjectError(error, { mcNumber, action: "wo_send_intellivite" });
+    try {
+      await client.chat.postEphemeral({
+        channel: channelId,
+        user: userId,
+        text: `Could not open the invite form for MC${mcNumber}. Please try again.`,
+      });
+    } catch (ephemeralError) {
+      logger.error({ err: ephemeralError, mcNumber }, "Failed to tell the user the invite form did not open");
+    }
     return;
   }
 
@@ -2207,6 +2283,7 @@ slackApp.action("wo_send_intellivite", async ({ ack, body, client }) => {
     await client.views.update({ view_id: viewId, view });
   } catch (error) {
     logger.error({ err: error, mcNumber }, "Failed to show Step 4 from Work Object action");
+    captureWorkObjectError(error, { mcNumber, action: "wo_send_intellivite", step: "show_step4" });
     wizardState.delete(wizardId);
   }
 });
@@ -2219,9 +2296,11 @@ slackApp.action("wo_decline", async ({ ack, body, client }) => {
     logger.warn({ userId }, "wo_decline with invalid MC value");
     return;
   }
+  let notified = false;
   try {
-    const { entry } = await ensureCarrier(mcNumber);
-    await declineCarrier(client, {
+    const { entry, error } = await ensureCarrier(mcNumber);
+    if (error) logger.warn({ mcNumber, error }, "Carrier lookup failed for card decline; posting outcome instead");
+    notified = await declineCarrier(client, {
       userId,
       mcNumber,
       channelId,
@@ -2232,6 +2311,17 @@ slackApp.action("wo_decline", async ({ ack, body, client }) => {
   } catch (error) {
     logger.error({ err: error, mcNumber }, "Failed to decline from Work Object action");
     captureWorkObjectError(error, { mcNumber, action: "wo_decline" });
+  }
+  try {
+    await client.chat.postEphemeral({
+      channel: channelId,
+      user: userId,
+      text: notified
+        ? `You declined MC${mcNumber}.`
+        : `Your decline for MC${mcNumber} was recorded, but the channel could not be notified.`,
+    });
+  } catch (error) {
+    logger.error({ err: error, mcNumber }, "Failed to post ephemeral decline result");
   }
 });
 

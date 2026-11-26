@@ -1,9 +1,11 @@
 // Builders for Slack Work Object payloads representing a carrier risk assessment.
-// Pure functions only; app.js requires this module (never the reverse).
+// No side effects (reads CARRIER_* env and the clock at call time); app.js requires
+// this module (never the reverse).
 // Docs: https://docs.slack.dev/messaging/work-objects-implementation
 //
 // The card entity is visible to everyone in the channel, so it must never carry
-// contact data (phone, email, contact names). Per-user detail goes in the flexpane.
+// contact data (phone, email, contact names). Longer detail (infractions, incidents)
+// goes in the flexpane.
 
 const ENTITY_TYPE = "slack#/entities/item";
 const DEFAULT_CARRIER_ICON_URL =
@@ -21,6 +23,7 @@ function carrierPageUrl(mc, dot) {
     .replaceAll("{dot}", encodeURIComponent(dot ?? ""));
 }
 
+// The card's tag colors have no orange (the modal's "Review Required" color), so use red.
 const TAG_COLORS = {
   Low: "green",
   Medium: "yellow",

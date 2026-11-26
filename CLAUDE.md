@@ -64,9 +64,9 @@
 
 ## Key Features
 
-- **Carrier Risk Assessment Wizard**: 4-step modal wizard initiated via `/risk [DOT_NUMBER]`
+- **Carrier Risk Assessment Wizard**: 4-step modal wizard initiated via `/risk [MC_NUMBER]`
   - Step 1: Carrier overview (name, MC#, DOT#, risk score, authority status)
-  - Step 2: Incident reports with pagination
+  - Step 2: Infractions by category and incident reports with pagination
   - Step 3: VIN verifications with pagination (10 per page)
   - Step 4: Contact selection or manual email entry for Intellivite invitation
 - **Intellivite Integration**: Send carrier onboarding invitations via email
@@ -81,11 +81,11 @@
 
 ```
 mcp-slackbot/
-├── app.js                              # Main Bolt application (~2,430 lines)
+├── app.js                              # Main Bolt application (~2,500 lines)
 ├── db.js                               # LibSQL database operations
 ├── logger.js                           # Pino structured logging + sensitive-data sanitizer
 ├── sentry-init.js                      # Sentry SDK init (no-op when SENTRY_DSN unset)
-├── work-objects.js                     # Pure Work Object payload builders (card + flexpane)
+├── work-objects.js                     # Work Object payload builders, no side effects (card + flexpane)
 ├── package.json                        # Dependencies, scripts, packageManager pin
 ├── pnpm-lock.yaml                      # pnpm lockfile
 ├── pnpm-workspace.yaml                 # pnpm settings (allowed build scripts)
@@ -100,7 +100,12 @@ mcp-slackbot/
 │   ├── app_sentry_sanitization.test.js # Sentry beforeSend scrubbing tests
 │   ├── channel_assessment.test.js      # Channel broadcast block tests
 │   ├── channel_broadcast_respond.test.js # Channel respond() tests
+│   ├── handler_harness.test.js         # Bolt handler harness self-tests
+│   ├── handlers_quickfixes.test.js     # Wizard handler + Step 4 submit tests
 │   ├── logger_sanitizer.test.js        # Logger redaction tests
+│   ├── logger_sentry_forwarding.test.js # Logger-to-Sentry forwarding tests
+│   ├── modal_blocks.test.js            # Wizard modal Block Kit tests
+│   ├── pr45_regressions.test.js        # PR #45 regression tests
 │   ├── runtime.test.js                 # Runtime/env sanity tests
 │   ├── sentry_init.test.js             # sentry-init.js init/no-op tests
 │   ├── token_refresh.test.js           # Token refresh + mutex tests
@@ -151,7 +156,7 @@ mcp-slackbot/
 
 - Bot scopes: `commands`, `chat:write`; Socket Mode on; Interactivity on
 - Work Objects: **Work Object Previews** enabled with entity type **Item**, and bot event `entity_details_requested` subscribed
-- The bot must be invited to every channel where `/risk` is used; otherwise the broadcast falls back to `respond(in_channel)` (not editable) and outcomes post as separate messages
+- The bot must be invited to every channel where `/risk` is used; otherwise the broadcast falls back to `respond(in_channel)` (not editable) and outcome posts fail with `not_in_channel` (the user is told the channel was not notified) unless `chat:write.public` is granted
 
 ## Application Structure (app.js)
 
@@ -167,7 +172,7 @@ mcp-slackbot/
 
 - `wizardState` - In-memory `Map` storing wizard session data by wizardId (not persistent across restarts)
 - No concurrency lock: anyone can run `/risk` on any carrier at the same time
-- `carrierCache` - In-memory `Map` keyed by MC: `{ data, incidents?, broadcast, expiresAt }`, 1-hour TTL (expired entries dropped on read and swept on write). Feeds the flexpane and card actions; the wizard state also holds `broadcast` so outcomes can update the original message
+- `carrierCache` - In-memory `Map` keyed by MC: `{ data, incidents?, broadcast?, expiresAt }`, 1-hour TTL (expired entries dropped on read and swept on write). Feeds the flexpane and card actions; the wizard state also holds `broadcast` so outcomes can update the original message
 
 ### API Functions
 
@@ -180,10 +185,10 @@ mcp-slackbot/
 
 ### Modal View Builders
 
-- `buildStep1View(wizardId, carrierData)` - Overview modal
-- `buildStep2View(wizardId, carrierData)` - Incident reports modal
-- `buildStep3View(wizardId, carrierData, page)` - VIN verifications modal
-- `buildStep4View(wizardId, carrierData)` - Contact/invite modal
+- `buildStep1View(carrierData, mcNumber, channelId, wizardId)` - Overview modal
+- `buildStep2View(wizardId, incidentReports, options)` - Infractions + incident reports modal
+- `buildStep3View(wizardId, options)` - VIN verifications modal
+- `buildStep4View(wizardId, contacts, options)` - Contact/invite modal
 - `buildErrorView(title, message)` - Error modal (defaults to the session-expired message)
 - `buildChannelAssessmentBlocks()` - Channel broadcast message blocks
 
@@ -192,10 +197,10 @@ mcp-slackbot/
 - **Command**: `/risk` - Initiates wizard, fetches carrier data, opens Step 1 modal, broadcasts the summary (`broadcastAssessment`)
 - **Actions**: `wizard_next`, `wizard_back`, `wizard_vins_next`, `wizard_vins_prev`, `wizard_incidents_next`, `wizard_incidents_prev`, `wizard_decline`, `select_contact`
 - **Work Object actions**: `wo_send_intellivite` (opens Step 4 directly), `wo_decline` (declines without the wizard). Both take the MC from the button `value`
-- **Events**: `entity_details_requested` - answers with `entity.presentDetails` (flexpane), or `error: { status: "not_found" | "internal_error" }`
+- **Events**: `entity_details_requested` - answers with `entity.presentDetails` (flexpane), or `error: { status: "not_found" | "internal_error" | "timeout" }`
 - **Outcomes**: `declineCarrier()` (shared by `wizard_decline` and `wo_decline`) and the Step 4 invite call `recordOutcome()`, which `chat.update`s the stored broadcast and falls back to a separate `chat.postMessage`. Never include contact emails
 - **View submissions**: `carrier_wizard_step4`
-- **View closed**: Cleanup handlers for wizard state and active assessments
+- **View closed**: Cleanup handlers for wizard state
 
 ## Development Guidelines
 
@@ -271,10 +276,10 @@ pnpm pm2:logs
 ## Slack Command Format
 
 ```
-/risk [DOT_NUMBER]
+/risk [MC_NUMBER]
 ```
 
-**Example**: `/risk 12345`
+**Example**: `/risk 123456`
 
 Opens a 4-step wizard modal for the requesting user and broadcasts a risk assessment summary to the channel.
 
