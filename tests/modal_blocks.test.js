@@ -267,7 +267,7 @@ describe("Step 4 contact cards", () => {
         view: { id: "V1", hash: "h-1", private_metadata: view.private_metadata },
       },
     });
-    expect(wizardState.get(`${wizardId}_selected_email`)).toBe("bob@carrier.com");
+    expect(wizardState.get(wizardId).selectedEmail).toBe("bob@carrier.com");
     const [update] = client.callsTo("views.update");
     expect(update.args).toMatchObject({ view_id: "V1", hash: "h-1" });
     const alert = update.args.view.blocks.find((b) => b.type === "alert");

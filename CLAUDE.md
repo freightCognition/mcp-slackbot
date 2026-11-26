@@ -167,7 +167,7 @@ mcp-slackbot/
 
 - `wizardState` - In-memory `Map` storing wizard session data by wizardId (not persistent across restarts)
 - No concurrency lock: anyone can run `/risk` on any carrier at the same time
-- `carrierCache` - In-memory `Map` keyed by MC: `{ data, incidents?, broadcast, channel, ts, expiresAt }`, 1-hour TTL pruned lazily on read. Feeds the flexpane and card actions; the wizard state also holds `broadcast` so outcomes can update the original message
+- `carrierCache` - In-memory `Map` keyed by MC: `{ data, incidents?, broadcast, expiresAt }`, 1-hour TTL (expired entries dropped on read and swept on write). Feeds the flexpane and card actions; the wizard state also holds `broadcast` so outcomes can update the original message
 
 ### API Functions
 

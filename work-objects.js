@@ -32,13 +32,23 @@ function riskTagColor(level) {
   return TAG_COLORS[level] || "gray";
 }
 
-function text(value, fallback = "N/A") {
+// Treats null/undefined/blank and the strings "null"/"undefined" (any case) as missing.
+function normalizeNullableText(value, fallback = "") {
   if (value === null || value === undefined) return fallback;
   const s = String(value).trim();
-  return s && s !== "null" && s !== "undefined" ? s : fallback;
+  if (!s) return fallback;
+  const lower = s.toLowerCase();
+  return lower === "null" || lower === "undefined" ? fallback : s;
 }
 
-function hasPoints(points) {
+function text(value, fallback = "N/A") {
+  return normalizeNullableText(value, fallback);
+}
+
+// True only when a numeric risk score is actually present. Guards against
+// treating a missing assessment (null/undefined TotalPoints) as a real score,
+// which would otherwise fall through to a misleading "Fail (0 pts)" or "Low".
+function isRiskPointsAvailable(points) {
   return points !== null && points !== undefined && Number.isFinite(Number(points));
 }
 
@@ -48,7 +58,7 @@ function stringField(key, label, value, extra = {}) {
 
 function coreFields(carrierData, riskLevel) {
   const risk = carrierData.RiskAssessmentDetails || {};
-  const available = Boolean(riskLevel) && hasPoints(risk.TotalPoints);
+  const available = Boolean(riskLevel) && isRiskPointsAvailable(risk.TotalPoints);
   const level = available ? riskLevel : "Unavailable";
   return [
     stringField(
@@ -65,7 +75,7 @@ function coreFields(carrierData, riskLevel) {
       stringField(
         `points_${cat.toLowerCase()}`,
         `${cat} Points`,
-        hasPoints(risk[cat]?.TotalPoints) ? String(Number(risk[cat].TotalPoints)) : "N/A",
+        isRiskPointsAvailable(risk[cat]?.TotalPoints) ? String(Number(risk[cat].TotalPoints)) : "N/A",
       ),
     ),
   ];
@@ -193,6 +203,9 @@ function buildFlexpaneMetadata(carrierData, mc, { riskLevel, incidents } = {}) {
 }
 
 module.exports = {
+  RISK_CATEGORIES,
+  normalizeNullableText,
+  isRiskPointsAvailable,
   carrierPageUrl,
   riskTagColor,
   buildCarrierEntity,

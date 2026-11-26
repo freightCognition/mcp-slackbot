@@ -140,7 +140,7 @@ describe("/risk channel broadcast", () => {
     const [state] = [...wizardState.values()].filter((v) => v && v.mcNumber);
     expect(state.broadcast).toMatchObject({ channel: "C1", ts: "999.1", isWorkObject: true });
     const entry = carrierCache.get("123456");
-    expect(entry).toMatchObject({ channel: "C1", ts: "999.1" });
+    expect(entry.broadcast).toMatchObject({ channel: "C1", ts: "999.1" });
     expect(entry.data.CompanyName).toBe("Acme Freight");
     expect(entry.expiresAt).toBeGreaterThan(Date.now() + 59 * 60 * 1000);
   });
@@ -382,6 +382,28 @@ describe("review fixes", () => {
     // Never-loaded incidents must not read as a clean record.
     expect(json(call.metadata)).not.toContain("No incident reports found");
     expect(json(call.metadata)).toContain("not loaded");
+  });
+
+  it("fetches incidents alongside the carrier so both fit the deadline on a cold cache", async () => {
+    // Each call takes 1.2s: sequential fetches (2.4s+) would miss the 2s deadline.
+    const slow = (route) => {
+      const original = routes[route];
+      routes[route] = (config) =>
+        new Promise((r) => setTimeout(r, 1200)).then(() => original(config));
+    };
+    ["GetCarrierData", "GetCarrierRiskAssessment", "GetCarrierIncidentReports"].forEach(slow);
+    const client = fakeClient();
+    vi.useFakeTimers();
+    try {
+      const done = getHandler("event", "entity_details_requested")({ event: flexEvent, client });
+      await vi.advanceTimersByTimeAsync(2500);
+      await done;
+    } finally {
+      vi.useRealTimers();
+    }
+    const call = client.callsTo("entity.presentDetails")[0].args;
+    expect(json(call.metadata)).toContain("Stolen load");
+    expect(carrierCache.get("123456").incidents).toHaveLength(1);
   });
 
   it("sends a timeout error when the carrier fetch misses the trigger deadline", async () => {

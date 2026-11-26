@@ -261,7 +261,7 @@ describe("Step 4 submit feedback", () => {
         contacts: [{ FirstName: "Jane", LastName: "Doe", Email: "jane@acme.test" }],
       });
     }
-    if (selected) wizardState.set(`${wizardId}_selected_email`, selected);
+    if (selected) wizardState.get(wizardId).selectedEmail = selected;
     const acks = [];
     const client = fakeClient();
     await getHandler("view", "carrier_wizard_step4")({

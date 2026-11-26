@@ -6,7 +6,13 @@ const axios = require("axios");
 const qs = require("qs");
 const { initDb, getTokens, saveTokens, logAuditEntry } = require("./db");
 const logger = require("./logger");
-const { buildCarrierEntity, buildFlexpaneMetadata } = require("./work-objects");
+const {
+  RISK_CATEGORIES,
+  normalizeNullableText,
+  isRiskPointsAvailable,
+  buildCarrierEntity,
+  buildFlexpaneMetadata,
+} = require("./work-objects");
 
 // Configurable API URL (default to production)
 const CARRIER_API_URL =
@@ -141,13 +147,6 @@ function getRiskLevel(points) {
   }
 }
 
-// True only when a numeric risk score is actually present. Guards against
-// treating a missing assessment (null/undefined TotalPoints) as a real score,
-// which would otherwise fall through to a misleading "Fail (0 pts)" or "Low".
-function isRiskPointsAvailable(points) {
-  return points !== null && points !== undefined && Number.isFinite(Number(points));
-}
-
 // Formats an overall/category risk score for display, or a clear
 // "data unavailable" notice when the score is missing.
 function formatRiskLevel(points) {
@@ -156,15 +155,6 @@ function formatRiskLevel(points) {
   }
   const pts = Number(points);
   return `${getRiskLevelEmoji(pts)} ${getRiskLevel(pts)} (${pts} pts)`;
-}
-
-function normalizeNullableText(value, fallback = "") {
-  if (value === null || value === undefined) return fallback;
-  const text = String(value).trim();
-  if (!text) return fallback;
-  const lower = text.toLowerCase();
-  if (lower === "null" || lower === "undefined") return fallback;
-  return text;
 }
 
 // Normalize a user-entered MC number from a Slack command.
@@ -256,20 +246,27 @@ function chunkLines(lines, maxLines = 5, maxChars = 1800) {
 // In-memory wizard state storage (keyed by view_id or user_id + mc_number)
 const wizardState = new Map();
 
-// Recent carrier lookups keyed by MC: { data, incidents?, broadcast?, channel, ts, expiresAt }.
+// Recent carrier lookups keyed by MC: { data, incidents?, broadcast?, expiresAt }.
 // Feeds the Work Object flexpane and card actions without refetching.
 const CARRIER_CACHE_TTL_MS = 60 * 60 * 1000;
 const carrierCache = new Map();
 
 function getCachedCarrier(mcNumber) {
-  const now = Date.now();
-  for (const [key, entry] of carrierCache) {
-    if (entry.expiresAt <= now) carrierCache.delete(key);
+  const key = String(mcNumber);
+  const entry = carrierCache.get(key);
+  if (entry && entry.expiresAt <= Date.now()) {
+    carrierCache.delete(key);
+    return null;
   }
-  return carrierCache.get(String(mcNumber)) || null;
+  return entry || null;
 }
 
 function cacheCarrier(mcNumber, fields) {
+  const now = Date.now();
+  // Sweep expired entries on write so the map stays bounded without a timer.
+  for (const [k, e] of carrierCache) {
+    if (e.expiresAt <= now) carrierCache.delete(k);
+  }
   const key = String(mcNumber);
   const entry = {
     ...getCachedCarrier(key),
@@ -434,12 +431,13 @@ function generateWizardId() {
   return `wiz_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
 }
 
-function buildLoadingView(mcNumber, channelId = null) {
+// wizardId (optional) lets closing the loading modal also drop that session.
+function buildLoadingView(mcNumber, channelId = null, wizardId) {
   return {
     type: "modal",
     callback_id: "carrier_wizard_loading",
     notify_on_close: true,
-    private_metadata: JSON.stringify({ mcNumber, channelId }),
+    private_metadata: JSON.stringify({ mcNumber, channelId, wizardId }),
     title: { type: "plain_text", text: "Carrier Assessment", emoji: true },
     close: { type: "plain_text", text: "Cancel", emoji: true },
     blocks: [
@@ -539,7 +537,6 @@ function buildChannelAssessmentBlocks(carrierData, mcNumber, userId) {
   ];
 }
 
-const RISK_CATEGORIES = ["Authority", "Insurance", "Operation", "Safety", "Other"];
 // Tag colors nearest the getRiskLevelEmoji() dots.
 const RISK_TAG_COLORS = {
   Low: "green",
@@ -616,9 +613,9 @@ function buildStep1View(carrierData, mcNumber, channelId, wizardId = null) {
   const state = normalizeNullableText(data.State, "N/A");
   const authorityStatus = normalizeNullableText(data.AuthorityStatus, "N/A");
 
-  // Generate wizard ID if not provided (first call) and store data in memory
+  // First call creates the session; later calls (Back) reuse it.
   const wId = wizardId || generateWizardId();
-  if (!wizardId) {
+  if (!wizardState.has(wId)) {
     wizardState.set(wId, { carrierData: data, mcNumber, channelId });
   }
 
@@ -1551,7 +1548,8 @@ slackApp.command("/risk", async ({ command, ack, respond, client }) => {
   }
 
   // Build Step 1 view and post channel broadcast + update modal in parallel
-  const view = buildStep1View(carrierData, mcNumber, channel_id);
+  const wizardId = generateWizardId();
+  const view = buildStep1View(carrierData, mcNumber, channel_id, wizardId);
 
   const channelMessagePromise = broadcastAssessment({
     client,
@@ -1585,29 +1583,16 @@ slackApp.command("/risk", async ({ command, ack, respond, client }) => {
     data: Array.isArray(carrierData) ? carrierData[0] : carrierData,
     incidents: undefined,
     broadcast,
-    channel: broadcast?.channel,
-    ts: broadcast?.ts,
   });
-  try {
-    const { wizardId } = JSON.parse(view.private_metadata || "{}");
-    const state = wizardState.get(wizardId);
-    if (state && broadcast) state.broadcast = broadcast;
-  } catch (error) {
-    logger.warn({ err: error, mcNumber }, "Failed to attach broadcast to wizard state");
-  }
+  const state = wizardState.get(wizardId);
+  if (state && broadcast) state.broadcast = broadcast;
 });
 
 // Swap the modal to a loading view before a slow fetch. Returns the new view
 // hash for the follow-up update, or null if the view is gone/stale.
 async function showStepLoading(client, body, state, wizardId) {
   try {
-    const loadingView = buildLoadingView(state.mcNumber, state.channelId);
-    // Carry wizardId so closing the loading modal also drops the session.
-    loadingView.private_metadata = JSON.stringify({
-      mcNumber: state.mcNumber,
-      channelId: state.channelId,
-      wizardId,
-    });
+    const loadingView = buildLoadingView(state.mcNumber, state.channelId, wizardId);
     const result = await client.views.update({
       view_id: body.view.id,
       hash: body.view.hash,
@@ -1699,7 +1684,6 @@ slackApp.action("wizard_next", async ({ ack, body, client }) => {
     });
   } else if (step === 3) {
     const { contacts, loadError } = await loadContacts(mcNumber);
-    state.contacts = contacts;
     newView = buildStep4View(wizardId, contacts, { loadError });
   }
 
@@ -1772,100 +1756,58 @@ slackApp.action("wizard_back", async ({ ack, body, client }) => {
   }
 });
 
-// Handle VIN pagination - Next
-slackApp.action("wizard_vins_next", async ({ ack, body, client }) => {
-  await ack();
+// Handle VIN pagination (0-based vinPage)
+for (const [actionId, delta] of [
+  ["wizard_vins_next", 1],
+  ["wizard_vins_prev", -1],
+]) {
+  slackApp.action(actionId, async ({ ack, body, client }) => {
+    await ack();
 
-  const metadata = JSON.parse(body.view.private_metadata || "{}");
-  const { wizardId, vinPage = 0, vinPageSize = VIN_PAGE_SIZE } = metadata;
-  const state = wizardState.get(wizardId);
+    const metadata = JSON.parse(body.view.private_metadata || "{}");
+    const { wizardId, vinPage = 0, vinPageSize = VIN_PAGE_SIZE } = metadata;
+    const state = wizardState.get(wizardId);
 
-  if (!state || !Array.isArray(state.vinVerifications)) {
-    logger.warn({ wizardId }, "VIN pagination requested without session");
+    if (!state || !Array.isArray(state.vinVerifications)) {
+      logger.warn({ wizardId }, "VIN pagination requested without session");
+      try {
+        await client.views.update({
+          view_id: body.view.id,
+          view: buildErrorView("Vehicles"),
+        });
+      } catch (error) {
+        logger.error({ err: error }, "Failed to show session expired view");
+      }
+      return;
+    }
+
+    const totalPages = Math.max(
+      1,
+      Math.ceil(state.vinVerifications.length / vinPageSize),
+    );
+    const page = Math.min(Math.max(vinPage + delta, 0), totalPages - 1);
+    state.vinPage = page;
+    state.vinPageSize = vinPageSize;
+
+    const newView = buildStep3View(wizardId, {
+      vinVerifications: state.vinVerifications,
+      page,
+      pageSize: vinPageSize,
+    });
+
     try {
       await client.views.update({
         view_id: body.view.id,
-        view: buildErrorView("Vehicles"),
+        hash: body.view.hash,
+        view: newView,
       });
     } catch (error) {
-      logger.error({ err: error }, "Failed to show session expired view");
+      logger.error({ err: error }, "Failed to update VIN pagination view");
     }
-    return;
-  }
-
-  const totalPages = Math.max(
-    1,
-    Math.ceil(state.vinVerifications.length / vinPageSize),
-  );
-  const nextPage = Math.min(vinPage + 1, totalPages - 1);
-  state.vinPage = nextPage;
-  state.vinPageSize = vinPageSize;
-
-  const newView = buildStep3View(wizardId, {
-    vinVerifications: state.vinVerifications,
-    page: nextPage,
-    pageSize: vinPageSize,
   });
+}
 
-  try {
-    await client.views.update({
-      view_id: body.view.id,
-      hash: body.view.hash,
-      view: newView,
-    });
-  } catch (error) {
-    logger.error({ err: error }, "Failed to update VIN pagination view");
-  }
-});
-
-// Handle VIN pagination - Prev
-slackApp.action("wizard_vins_prev", async ({ ack, body, client }) => {
-  await ack();
-
-  const metadata = JSON.parse(body.view.private_metadata || "{}");
-  const { wizardId, vinPage = 0, vinPageSize = VIN_PAGE_SIZE } = metadata;
-  const state = wizardState.get(wizardId);
-
-  if (!state || !Array.isArray(state.vinVerifications)) {
-    logger.warn({ wizardId }, "VIN pagination requested without session");
-    try {
-      await client.views.update({
-        view_id: body.view.id,
-        view: buildErrorView("Vehicles"),
-      });
-    } catch (error) {
-      logger.error({ err: error }, "Failed to show session expired view");
-    }
-    return;
-  }
-
-  const totalPages = Math.max(
-    1,
-    Math.ceil(state.vinVerifications.length / vinPageSize),
-  );
-  const prevPage = Math.max(vinPage - 1, 0);
-  const clampedPage = Math.min(prevPage, totalPages - 1);
-  state.vinPage = clampedPage;
-  state.vinPageSize = vinPageSize;
-
-  const newView = buildStep3View(wizardId, {
-    vinVerifications: state.vinVerifications,
-    page: clampedPage,
-    pageSize: vinPageSize,
-  });
-
-  try {
-    await client.views.update({
-      view_id: body.view.id,
-      hash: body.view.hash,
-      view: newView,
-    });
-  } catch (error) {
-    logger.error({ err: error }, "Failed to update VIN pagination view");
-  }
-});
-
-// Handle incident pagination (5 per page, 1-based incidentPage)
+// Handle incident pagination (INCIDENT_PAGE_SIZE per page, 1-based incidentPage)
 for (const [actionId, delta] of [
   ["wizard_incidents_next", 1],
   ["wizard_incidents_prev", -1],
@@ -1889,14 +1831,9 @@ for (const [actionId, delta] of [
       logger.warn({ wizardId }, "Incident pagination requested without session");
       newView = buildErrorView("Risk Details");
     } else {
-      const totalPages = Math.max(
-        1,
-        Math.ceil((state.incidentReports || []).length / 5), // buildStep2View shows 5 per page
-      );
-      const newPage = Math.min(Math.max(incidentPage + delta, 1), totalPages);
-      state.incidentPage = newPage;
+      // buildStep2View clamps the page and stores it on state.
       newView = buildStep2View(wizardId, state.incidentReports, {
-        incidentPage: newPage,
+        incidentPage: incidentPage + delta,
       });
     }
 
@@ -1944,8 +1881,6 @@ slackApp.action("wizard_decline", async ({ ack, body, client }) => {
   const { mcNumber, channelId, carrierData, broadcast } = state;
   const userId = body.user.id;
 
-  // Clear wizard state
-  wizardState.delete(`${wizardId}_selected_email`);
   wizardState.delete(wizardId);
 
   await declineCarrier(client, { userId, mcNumber, channelId, carrierData, broadcast });
@@ -1992,9 +1927,10 @@ slackApp.action("select_contact", async ({ ack, body, client }) => {
     // Fall back to the raw value for backward compatibility with any older view.
     const state = wizardState.get(wizardId);
     const selectedEmail = state?.contactEmails?.[selectedValue] || selectedValue;
-    if (state) state.emailInputVersion = (state.emailInputVersion || 0) + 1;
-    const stateKey = `${wizardId}_selected_email`;
-    wizardState.set(stateKey, selectedEmail);
+    if (state) {
+      state.emailInputVersion = (state.emailInputVersion || 0) + 1;
+      state.selectedEmail = selectedEmail;
+    }
     logger.info(
       { userId: body.user.id, selectedEmail: redactEmail(selectedEmail) },
       "Contact selected",
@@ -2039,9 +1975,7 @@ slackApp.view("carrier_wizard_step4", async ({ ack, body, view, client }) => {
     Object.keys(values).find((id) => id.startsWith("manual_email_block")) ||
     "manual_email_block";
   const manualEmail = values[manualBlockId]?.manual_email_input?.value;
-  const stateKey = `${wizardId}_selected_email`;
-  const selectedEmail = wizardState.get(stateKey);
-  const email = manualEmail || selectedEmail;
+  const email = manualEmail || state.selectedEmail;
 
   const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
   if (!email || !emailRegex.test(email)) {
@@ -2070,7 +2004,6 @@ slackApp.view("carrier_wizard_step4", async ({ ack, body, view, client }) => {
   });
 
   // The progress/result views have no view_closed cleanup, so release now.
-  wizardState.delete(stateKey);
   wizardState.delete(wizardId);
 
   logger.info(
@@ -2178,6 +2111,14 @@ slackApp.event("entity_details_requested", async ({ event, client }) => {
       return;
     }
     const deadline = Date.now() + FLEXPANE_DEADLINE_MS;
+    // Fetch incidents alongside the carrier so both share the deadline.
+    // A late result still fills the cache for the next open.
+    const incidentFetch = getCachedCarrier(mcNumber)?.incidents
+      ? null
+      : fetchCarrierIncidentReports(mcNumber).then((result) => {
+          if (result.success) cacheCarrier(mcNumber, { incidents: result.data?.IncidentReports || [] });
+          else logger.warn(context, "Failed to load incident reports for flexpane");
+        });
     const carrier = await withDeadline(ensureCarrier(mcNumber), FLEXPANE_DEADLINE_MS);
     if (carrier === DEADLINE_MISSED) {
       logger.warn(context, "Carrier fetch missed the flexpane deadline");
@@ -2189,19 +2130,13 @@ slackApp.event("entity_details_requested", async ({ event, client }) => {
       await presentError(error === "not_found" ? "not_found" : "internal_error");
       return;
     }
-    if (!entry.incidents) {
-      // A late result still fills the cache for the next open.
-      const incidentFetch = fetchCarrierIncidentReports(mcNumber).then((result) => {
-        if (result.success) entry.incidents = result.data?.IncidentReports || [];
-        else logger.warn(context, "Failed to load incident reports for flexpane");
-      });
-      if ((await withDeadline(incidentFetch, deadline - Date.now())) === DEADLINE_MISSED) {
-        logger.warn(context, "Incident reports missed the flexpane deadline");
-      }
+    if (incidentFetch && (await withDeadline(incidentFetch, deadline - Date.now())) === DEADLINE_MISSED) {
+      logger.warn(context, "Incident reports missed the flexpane deadline");
     }
+    const incidents = getCachedCarrier(mcNumber)?.incidents;
     const metadata = buildFlexpaneMetadata(entry.data, mcNumber, {
       riskLevel: riskLevelFor(entry.data),
-      incidents: entry.incidents,
+      incidents,
     });
     if (!metadata) {
       logger.warn(context, "CARRIER_PAGE_URL unset; cannot build flexpane metadata");
@@ -2228,8 +2163,7 @@ slackApp.action("wo_send_intellivite", async ({ ack, body, client }) => {
 
   // trigger_id expires after 3s, so open a loading modal before slow fetches.
   const wizardId = generateWizardId();
-  const loadingView = buildLoadingView(mcNumber, channelId);
-  loadingView.private_metadata = JSON.stringify({ mcNumber, channelId, wizardId });
+  const loadingView = buildLoadingView(mcNumber, channelId, wizardId);
   let viewId;
   try {
     viewId = (await client.views.open({ trigger_id: body.trigger_id, view: loadingView })).view.id;
@@ -2241,7 +2175,11 @@ slackApp.action("wo_send_intellivite", async ({ ack, body, client }) => {
 
   let view;
   try {
-    const { entry, error } = await ensureCarrier(mcNumber);
+    // Contacts need only the MC, so load them alongside the carrier.
+    const [{ entry, error }, { contacts, loadError }] = await Promise.all([
+      ensureCarrier(mcNumber),
+      loadContacts(mcNumber),
+    ]);
     if (!entry) {
       view = buildErrorView(
         "Intellivite",
@@ -2257,7 +2195,6 @@ slackApp.action("wo_send_intellivite", async ({ ack, body, client }) => {
         broadcast: broadcastFor(mcNumber, channelId, messageTs),
         fromCard: true,
       });
-      const { contacts, loadError } = await loadContacts(mcNumber);
       view = buildStep4View(wizardId, contacts, { loadError });
     }
   } catch (error) {
@@ -2309,10 +2246,7 @@ slackApp.view(
       const { wizardId } = metadata;
 
       if (wizardId) {
-        if (wizardState.has(wizardId)) {
-          wizardState.delete(wizardId);
-          const stateKey = `${wizardId}_selected_email`;
-          wizardState.delete(stateKey);
+        if (wizardState.delete(wizardId)) {
           logger.info({ wizardId }, "Step 4 wizard closed, cleaned up state");
         }
       }
@@ -2332,9 +2266,7 @@ slackApp.view(
       const { wizardId } = metadata;
 
       if (wizardId) {
-        if (wizardState.has(wizardId)) {
-          wizardState.delete(`${wizardId}_selected_email`);
-          wizardState.delete(wizardId);
+        if (wizardState.delete(wizardId)) {
           logger.info({ wizardId }, "Wizard closed, cleaned up state");
         }
       }
@@ -2353,10 +2285,7 @@ slackApp.view(
       const metadata = JSON.parse(view.private_metadata || "{}");
       const { mcNumber, channelId, wizardId } = metadata;
       // Closed while loading a later step: drop that wizard's session.
-      if (wizardId) {
-        wizardState.delete(`${wizardId}_selected_email`);
-        wizardState.delete(wizardId);
-      }
+      if (wizardId) wizardState.delete(wizardId);
       logger.info({ mcNumber, channelId }, "Loading modal closed by user");
     } catch (error) {
       logger.error({ err: error }, "Error handling loading view close");

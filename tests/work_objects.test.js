@@ -120,6 +120,16 @@ describe("work-objects", () => {
       expect(a.metadata_last_modified).toBeLessThan(1e11); // seconds, not ms
     });
 
+    it("treats \"NULL\"/\"Undefined\" in any case as missing, like the modal", () => {
+      const e = buildCarrierEntity(
+        { ...carrier, TrucksTotal: "NULL", AuthorityStatus: "Undefined" },
+        "555555",
+        { riskLevel: "Fail" },
+      );
+      expect(field(e, "trucks").value).toBe("N/A");
+      expect(field(e, "authority_status").value).toBe("N/A");
+    });
+
     it("uses CARRIER_ICON_URL when set", () => {
       process.env.CARRIER_ICON_URL = "https://cdn.example.com/icon.png";
       expect(build().entity_payload.attributes.product_icon.url).toBe(
